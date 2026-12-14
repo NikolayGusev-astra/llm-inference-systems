@@ -114,21 +114,23 @@ DGX Spark несёт ConnectX-7 (200 Гбит/с ≈ 25 ГБ/с) и официа
 
 ### 4.3 Порог выгодности
 
-Формула та же, что в модуле 13: раскладка «префилл на unified, decode на GPU» выигрывает, когда
+Сравним с локальным prefill на том же GPU при одинаковом декодировании. Для последовательных этапов без очереди перенос выгоден, если
 
 ```text
-T_{prefill}^{unified}(n) + \frac{KV_{bytes}(n)}{BW_{link}} < T_{prefill}^{GPU}(n) + T_{decode}^{GPU}\cdot\Delta
+T_{prefill}^{unified}(n) + T_{pack} + KV_{bytes}(n)/BW_{link} + T_{restore} < T_{prefill}^{GPU}(n)
 ```
 
-где Δ — разница decode-скорости на GPU против decode на unified (на больших моделях GPU decode быстрый **только** если все веса локальны — иначе это не decode-ускорение, а additional PCIe-traffic). Отсюда правило: гибрид имеет смысл для **dense-моделей, не влезающих в VRAM**, только если decode остаётся на unified, а GPU делает draft/rank — либо для MoE, где decode-часть (attention + top-k router) помещается в VRAM, а эксперты берутся из RAM.
+При разных местах декодирования прибавьте к каждой стороне время генерации одинакового числа токенов. Прямой перенос требует совместимых состояний (модуль 13). Отдельный драфтер обычно строит собственный кэш.
 
 ## Задание 17.1: калькулятор placement
 
 Реализуйте `placement.py`: для заданного железа (память, ширина, пиковые FLOPs) и модели (параметры, активные параметры для MoE, KV-конфиг) перебрать варианты раскладки и выдать ожидаемый tok/s по memory-bound формуле модуля 01.
 
-Интерфейс:
+Эскиз интерфейса (полная программа ниже):
 
 ```python
+from dataclasses import dataclass
+
 @dataclass(frozen=True)
 class Device:
     name: str
@@ -145,7 +147,7 @@ class ModelSpec17:
     kv_bytes_per_token: int
 
 def placements(dev: Device, m: ModelSpec17, ctx: int, bits_weights: float) -> list[dict]:
-    """Возвращает все feasible-раскладки: (все_на_gpu, moe_offload, cpu_split_fallback)
+    """Возвращает все feasible-раскладки: (all_local, moe_offload)
     с полями: scheme, fits, tok_s_decode, ttft_s, notes."""
 
 def best(dev: Device, m: ModelSpec17, ctx: int, bits_weights: float) -> dict:
@@ -155,19 +157,17 @@ def best(dev: Device, m: ModelSpec17, ctx: int, bits_weights: float) -> dict:
 Модель расчёта (всё из модуля 01):
 
 - веса: `n_params * bits_weights / 8`; KV: `kv_bytes_per_token * ctx`;
-- **unified**: все веса читаются с BW устройства → `tok_s = BW / (bytes_чтения_на_токен)`, где bytes = `n_active * bits/8` (+ доля cache-miss для offload-варианта);
-- **moe_offload**: hot-часть (attention + router + top-k доля экспертов, параметризуйте `hot_frac`) в «быстрой» зоне, cold — в общей; если unified — разницы нет, если дискретная — cold-чтение через PCIe BW;
-- **decode vs prefill**: TTFT = `2 * n_params * ctx / flops` (compute-bound, модуль 01) — на этом месте FP4-петафлопсы Spark наконец работают.
+- На шаге полного внимания при одном запросе читаем активные веса и весь накопленный KV один раз. Это идеализированный расчёт без временных буферов и накладных расходов. Ёмкости в коде заданы в ГиБ.
+- Для дискретной GPU с MoE предполагаем достаточно RAM и место в VRAM для KV и доли `hot_frac` весов. Для простоты такая же доля активных байтов попадает в кэш. Передачу остальных добавляем к чтению на GPU. В общей памяти перенос между CPU и GPU не создаёт дополнительной ёмкости.
+- Поле `ttft_s` оценивает только линейные слои prefill: `2 * n_active * ctx / (flops * 0.4)`. Пики разных форматов и доля использования условны. Очередь, внимание и перенос весов сюда не входят.
 
-Проверьте на трёх устройствах (M3 Ultra 512 ГБ/800 ГБ/с; Spark 128 ГБ/273 ГБ/с/1 PFLOP FP4; 4090 24 ГБ/1008 ГБ/с) и двух моделях (Qwen3-8B dense; MoE 35B с 3B активных). Ожидаемые порядки: Qwen3-8B W4 на Spark ≈ 55–60 tok/s; MoE-35B W4 на Spark с offload — не ниже ~40 tok/s (см. наш замер 40 tok/s как нижнюю границу реальности).
-
-## Задание 17.2: симуляция MoE offload — hit-rate против wall-clock
+## Задание 17.2: кэш экспертов и расчётное время
 
 Смоделируйте поток токенов через MoE-слой с cold-экспертами в RAM и hot-кешем ограниченного объёма. На каждый токен активируются top-k из E экспертов; если все k экспертов в кеше — быстрый путь (чтение из VRAM-зоны), иначе miss: подгрузка недостающих экспертов из RAM (в общем массиве — с конкуренцией за контроллер; на дискретной GPU — через PCIe).
 
-Параметры: E=256 экспертов, top_k=8, вес эксперта 200 МБ (MXFP4), hot-кеш вмещает C экспертов, hit-чтение 1008 ГБ/с (VRAM) или 273 ГБ/с (unified), miss-транспорт 25 ГБ/с (PCIe gen5 / ConnectX) или 100 ГБ/с (внутри массива, штраф на конкуренцию — параметризуйте). Стратегии вытеснения: LRU и LFU против **router-aware** (кеш по предсказанию router'а на следующий токен — у LLM-текста эксперты коррелируют по токенам сильнее случайного).
+Параметры одного слоя: 256 экспертов по 200 МБ, восемь разных экспертов на токен. Один переходит с прошлого шага, остальные семь выбираются случайно. Чтение на GPU: 1008 ГБ/с, дополнительная передача при промахе: 25 ГБ/с. Сравните LRU и LFU на одной последовательности.
 
-Замерьте wall-clock на 100k токенов как функцию C (0, 16, 32, 64, 128) для каждой стратегии и выведите: hit-rate, средний tok/s, сравнение с «всё в RAM» и «всё в кеше». Ожидаемый вывод: router-aware при C=32 обгоняет LRU при C=64 — предсказание router'а стоит дешевле, чем лишний ГБ кеша.
+Для 100 000 токенов рассчитайте долю попаданий по обращениям к экспертам и скорость по времени чтения и передачи. Это не измерение времени выполнения Python и не скорость всей модели.
 
 ## Код
 
@@ -184,7 +184,7 @@ def best(dev: Device, m: ModelSpec17, ctx: int, bits_weights: float) -> dict:
 from __future__ import annotations
 
 import sys
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import dataclass
 
 # ======================================================================
@@ -229,8 +229,8 @@ def kv_total(m: ModelSpec17, ctx: int) -> float:
 
 
 def ttft_s(m: ModelSpec17, dev: Device, ctx: int, mf: float = 0.4) -> float:
-    """Prefill: 2*N*ctx FLOP (модуль 01), mf — реальная утилизация."""
-    return 2 * m.n_params * ctx / (dev.flops * mf)
+    """Prefill: 2*N_active*ctx FLOP, mf — условная утилизация."""
+    return 2 * m.n_active * ctx / (dev.flops * mf)
 
 
 def placements(dev: Device, m: ModelSpec17, ctx: int,
@@ -245,31 +245,25 @@ def placements(dev: Device, m: ModelSpec17, ctx: int,
     # 1) всё в памяти устройства (вес+KV целиком)
     fits = wb + kb <= dev.total_bytes
     if fits:
-        tok_s = dev.bw_bytes_s / (ab + m.kv_bytes_per_token)  # чтение активных весов + KV-хвост
+        tok_s = dev.bw_bytes_s / (ab + kb)
         out.append(dict(scheme="all_local", fits=True,
                         tok_s_decode=tok_s, ttft_s=ttft_s(m, dev, ctx),
                         notes=f"веса+KV={ (wb+kb)/2**30:.1f} GiB"))
 
-    # 2) MoE offload: cold-эксперты через медленный путь (только если не влезло целиком)
-    if not fits or not dev.unified:
-        # при offload кешем пользуется hot_frac активных байтов;
-        # miss-часть едет по медленному каналу (PCIe для дискретной, тот же массив для unified)
-        miss_bw = 25e9 if not dev.unified else dev.bw_bytes_s / 4  # конкуренция за контроллер
-        tok_s = 1.0 / (hot_frac * ab / dev.bw_bytes_s
-                       + (1 - hot_frac) * ab / miss_bw
-                       + m.kv_bytes_per_token / dev.bw_bytes_s)
+    if (not dev.unified and m.n_active < m.n_params
+            and kb + wb * hot_frac <= dev.total_bytes):
+        miss_bw = 25e9
+        tok_s = 1 / ((ab + kb) / dev.bw_bytes_s + (1 - hot_frac) * ab / miss_bw)
         out.append(dict(scheme="moe_offload", fits=True,
                         tok_s_decode=tok_s, ttft_s=ttft_s(m, dev, ctx),
                         notes=f"hot={hot_frac:.0%}, miss-BW={miss_bw/1e9:.0f} ГБ/с"))
-
-    # 3) fallback: не влезает даже с offload — CPU-split (не рекомендуем, для полноты)
-    if wb + kb > dev.total_bytes and dev.unified:
-        pass  # на unified массив один: «не влезло» == нужны offload-схемы, не CPU-split
     return out
 
 
 def best(dev: Device, m: ModelSpec17, ctx: int, bits_weights: float = 4.5) -> dict:
     cand = [p for p in placements(dev, m, ctx, bits_weights) if p["fits"]]
+    if not cand:
+        raise ValueError("нет подходящей раскладки")
     return max(cand, key=lambda p: p["tok_s_decode"])
 
 
@@ -282,9 +276,6 @@ def run_placement():
                 print(f"{dev.name:>20} | {m.name:<18} | ctx {ctx:>5} | "
                       f"{b['scheme']:<11} | {b['tok_s_decode']:7.1f} tok/s | "
                       f"TTFT {b['ttft_s']:6.2f} с | {b['notes']}")
-    print("\nКонтроль: Qwen3-8B W4 на Spark ~ BW/байты = 273e9/4.61e9 ≈ 59 tok/s (теор.), "
-          "реальность 60–80% => 35–47; наш замер MoE-35B — 40 tok/s.")
-
 
 # ======================================================================
 # Задание 17.2: MoE hot/cold expert offload
@@ -295,63 +286,40 @@ HIT_BW, MISS_BW = 1008e9, 25e9          # VRAM-чтение и транспор�
 N_TOKENS = 100_000
 
 
-def simulate_experts(strategy: str, cache_cap: int, router_aware: bool = False,
-                     seed: int = 17):
-    """Поток токенов: next-expert коррелирует с текущим (текстовая близость).
-    Возвращает (hit_rate, wall_s)."""
+def simulate_experts(strategy: str, cache_cap: int, seed: int = 17):
+    if strategy not in ("LRU", "LFU") or not 0 <= cache_cap <= E:
+        raise ValueError("strategy or capacity")
     rng = np.random.default_rng(seed)
-    cache: set = set()
-    evict = deque()                        # для LRU
-    freq = Counter()                       # для LFU
-    hits = misses = 0
-    miss_bytes = 0.0
+    cache = {}  # порядок вставки: от старого к новому
+    freq = Counter()
+    hits = 0
     cur = int(rng.integers(E))
     for _ in range(N_TOKENS):
-        # top-k: 5 экспертов «тянутся» к предыдущим, 3 случайные
-        needed = set([cur] + [int(x) for x in rng.integers(0, E, 4)] +
-                     [int(x) for x in rng.integers(0, E, TOP_K - 5)])
-        in_cache = needed & cache
-        hits += len(in_cache)
-        misses += TOP_K - len(in_cache)
-        miss_bytes += (TOP_K - len(in_cache)) * EXPERT_MB * 2**20
-        # При C=0 горячего кеша нет: все эксперты остаются cold.
-        if cache_cap == 0:
-            cur = int(rng.choice(tuple(needed)))
+        others = rng.choice(E - 1, TOP_K - 1, replace=False).tolist()
+        needed = [cur] + [x + (x >= cur) for x in others]
+        cur = needed[int(rng.integers(TOP_K))]
+        hits += sum(x in cache for x in needed)
+        if not cache_cap:
             continue
-        # вытеснение до capacity с учётом новых
-        for ex in needed - cache:
-            while len(cache) >= cache_cap:
-                if strategy == "LRU":
-                    victim = evict.popleft()
-                elif strategy == "LFU":
-                    victim = min(cache, key=lambda x: freq[x])
-                else:  # router-aware: предпочитаем не предсказанных
-                    pred = {cur} | {int(x) for x in rng.integers(0, E, 4)}
-                    cold = cache - pred
-                    victim = (min(cold, key=lambda x: freq[x]) if cold
-                              else min(cache, key=lambda x: freq[x]))
-                cache.discard(victim)
-                if victim in evict:
-                    evict.remove(victim)
-            cache.add(ex)
-            evict.append(ex)
-            freq[ex] += 1
-        freq.update(in_cache)
-        cur = int(rng.choice(tuple(needed)))      # корреляция со следующим токеном
-    hit_rate = hits / (N_TOKENS * TOP_K)
-    # wall-clock: hot-чтение по HIT_BW, miss-транспорт по MISS_BW;
-    # hot-часть всегда читает все TOP_K экспертов (это и есть "вычислитель читает веса")
-    wall = (N_TOKENS * TOP_K * EXPERT_MB * 2**20) / HIT_BW + miss_bytes / MISS_BW
-    return hit_rate, wall, N_TOKENS / wall
+        freq.update(needed)
+        for x in needed:
+            cache.pop(x, None)
+            cache[x] = None
+        while len(cache) > cache_cap:
+            victim = next(iter(cache)) if strategy == "LRU" else min(cache, key=freq.get)
+            del cache[victim]
+    total = N_TOKENS * TOP_K
+    wall = EXPERT_MB * 1e6 * (total / HIT_BW + (total - hits) / MISS_BW)
+    return hits / total, wall, N_TOKENS / wall
 
 
 def run_moe():
     print("== 17.2: MoE offload, E=256, top_k=8, эксперт 200 МБ ==")
     print(f"baseline 'всё в RAM' (miss на всё): "
-          f"{N_TOKENS / ((N_TOKENS * TOP_K * EXPERT_MB * 2**20) / MISS_BW):.1f} tok/s")
+          f"{1 / (TOP_K * EXPERT_MB * 1e6 * (1/HIT_BW + 1/MISS_BW)):.1f} tok/s")
     print(f"upper bound 'всё в кеше'          : "
-          f"{N_TOKENS / ((N_TOKENS * TOP_K * EXPERT_MB * 2**20) / HIT_BW):.1f} tok/s\n")
-    for strategy in ("LRU", "LFU", "router-aware"):
+          f"{N_TOKENS / ((N_TOKENS * TOP_K * EXPERT_MB * 1e6) / HIT_BW):.1f} tok/s\n")
+    for strategy in ("LRU", "LFU"):
         for cap in (0, 16, 32, 64, 128):
             hr, wall, tps = simulate_experts(strategy, cap)
             print(f"{strategy:<12} C={cap:>3} | hit {hr:5.1%} | {tps:7.1f} tok/s")
@@ -371,16 +339,17 @@ if __name__ == "__main__":
 ## Как проверить
 
 ```bash
-cd modules && python module17.py
+# Сохраните полную программу в module17.py
+python module17.py
 ```
 
 Чеклист:
 
-- [ ] 17.1: Qwen3-8B W4 на Spark в схеме `all_local` даёт ≈ 273e9 / (8.19e9×0.5625 + 144×1024) ≈ 55–59 tok/s теоретических; MoE-35B на Spark — `moe_offload`, 40–70 tok/s в зависимости от hot_frac (замер 40 tok/s — реалистичный hot_frac ≈ 0.5 и эффективность ~80%).
-- [ ] 17.1: у RTX 4090 MoE-35B схема `all_local` невыполнима (35e9×0.5625 = 19.7 ГБ > 24 ГБ минус KV) — должен выбираться `moe_offload` с miss-BW 25 ГБ/с и низким tok/s.
-- [ ] 17.1: TTFT MoE-35B на Spark при ctx=65536 заметно меньше, чем на M3 Ultra (0.4 × 1e15 против 0.4 × 24e12) — единственное место, где «петафлопс» реален.
-- [ ] 17.2: hit-rate растёт с C и выходит на плато к C=128; router-aware ≥ LRU при том же C.
-- [ ] 17.2: baseline (C=0) ≈ 25 ГБ/с / 1.6 ГБ на токен ≈ 15.5 tok/s; upper bound ≈ 1008/1.6 ≈ 630 tok/s — разрыв ×40 показывает цену каждого процента hit-rate.
+- [ ] 17.1: на Spark обе модели помещаются целиком. С увеличением контекста растёт трафик KV и падает расчётная скорость.
+- [ ] На RTX 4090 MoE-35B помещается целиком при 4096 позициях, но при 65536 требуется выгрузка экспертов.
+- [ ] Если KV не помещается даже без весов, калькулятор не предлагает раскладок.
+- [ ] 17.2: при C=0 обе стратегии дают ноль попаданий.
+- [ ] 17.2: при C=0 скорость равна `1 / (1.6/25 + 1.6/1008)` токенов/с; при всех попаданиях предел равен 630 токенам/с.
 - [ ] Формула байт/токен сходится с модулем 00: Qwen3-8B KV fp16 = 144 КиБ/токен, W4-веса = 4.61 ГБ.
 
 ## Сводка
@@ -395,5 +364,4 @@ cd modules && python module17.py
 
 
 ---
-
 

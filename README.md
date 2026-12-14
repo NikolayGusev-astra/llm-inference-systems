@@ -6,7 +6,7 @@
 
 ```text
 llm-inference-systems/
-  modules/       18 глав курса, Markdown
+  modules/       19 глав курса, Markdown
   illustrations/ SVG-диаграммы глав
   papers/        конспекты и первичные источники
   outlines/      планы модулей
@@ -18,9 +18,20 @@ llm-inference-systems/
 
 ## Как проходить
 
-Идите по модулям от `00-intro.md` до `17-unified-hybrid.md`. В каждом модуле есть формулы, runnable-код или лабораторная и критерии проверки.
+Идите по модулям от `00-intro.md` до `18-agent-capacity.md`. В каждом модуле есть формулы, runnable-код или лабораторная и критерии проверки.
+
+## Версия 1.2.0: полезная ёмкость
+
+[Модуль 18](modules/18-agent-capacity.md) можно пройти отдельно без GPU. Пример содержит учебные данные, а не телеметрию сервера. Из корня репозитория:
+
+```sh
+python3 labs/capacity.py labs/example.json
+python3 -m unittest discover -s labs
+```
+
+Сборка материалов для сайта: `python3 harness/integrate_site.py --site /путь/к/отдельному/каталогу`. Команда экспортирует Markdown и рисунки, не публикует и не меняет хостинг. При переносе в портал проверьте отдельно список курсов и страницу курса.
 
 ## Обновления
 
-Инструкция подписки находится в корне репозитория: [SUBSCRIBE.md](../SUBSCRIBE.md).
-История изменений курса: [CHANGELOG.md](../CHANGELOG.md).
+Инструкция подписки находится в корне репозитория: [SUBSCRIBE.md](./SUBSCRIBE.md).
+История изменений курса: [CHANGELOG.md](./CHANGELOG.md).

@@ -254,10 +254,12 @@ def measure(url: str, prompt: str, max_tokens: int = 64, timeout: float = 120.0)
       ttft_ms: float   — от отправки запроса до первого непустого delta.content
       tpot_ms: float   — (t_last - t_first) / (n_tokens - 1); 0.0 если токен один
       e2e_ms:  float   — полное время до [DONE]
-      tokens:  int     — число полученных токенов (непустых delta)
+      tokens:  int     — число непустых delta.content
       text:    str     — склеенный ответ
     """
 ```
+
+В учебном сервере один фрагмент соответствует одному токену. На реальном сервере `tokens` здесь считает фрагменты, а `tpot_ms` показывает средний интервал между ними. Без подтверждения соответствия 1:1 не выдавайте эти числа за токены и TPOT; для расчёта стоимости используйте фактический `usage.completion_tokens`.
 
 Запустите на `llama-server` три запроса с одинаковым промптом и `max_tokens=128`, сведите в таблицу:
 
@@ -271,9 +273,9 @@ def measure(url: str, prompt: str, max_tokens: int = 64, timeout: float = 120.0)
 
 ## Задание 11.2: нагрузочный мини-тест с пуассоновским потоком
 
-20 запросов, пуассоновское поступление (экспоненциальные интервалы), два режима: `rate=1 rps` (сервер недогружен) и `rate=8 rps` (сервер за пределом при 2 слотах). Соберите TTFT p50/p95, TPOT p50/p95, агрегированный throughput и посчитайте `/1M токенов при цене`0.50/час (аренда CPU-инстанса).
+20 запросов, пуассоновское поступление (экспоненциальные интервалы), два режима: `rate=1 rps` (сервер недогружен) и `rate=8 rps` (сервер за пределом при 2 слотах). Соберите TTFT p50/p95, TPOT p50/p95, агрегированный throughput и посчитайте USD за миллион токенов при цене 0.50 USD/час (аренда CPU-инстанса).
 
-Ожидаемая картина: при `rate=1` TTFT ≈ одиночному TTFT (очереди нет), throughput = `rate × tokens`. При `rate=8` TTFT p95 вырастает в разы (очередь), throughput упирается в потолок `slots × tok/s_на_слот`, а TPOT остаётся почти неизменным — это признак того, что вы упёрлись в **очередь, а не в деградацию декодирования**. Различать эти два состояния — главный навык модуля.
+Для двух слотов при 64 токенах время обслуживания около `0.09 + 63/40 = 1.665 с`, предел около 1.2 запроса/с. Даже при 1 запросе/с случайные всплески создают очередь; при 8 запросах/с она устойчиво растёт.
 
 ## Код
 
@@ -426,13 +428,12 @@ def measure(url: str, prompt: str, max_tokens: int = 64,
             payload = line[5:].strip()
             if payload == "[DONE]":
                 break
-            try:
-                obj = json.loads(payload)
-            except json.JSONDecodeError:
-                continue
+            obj = json.loads(payload)
+            if "error" in obj:
+                raise RuntimeError(obj["error"])
 
             delta = ""
-            if "choices" in obj:              # OpenAI-схема
+            if obj.get("choices"):              # OpenAI-схема
                 ch = obj["choices"][0]
                 delta = (ch.get("delta") or {}).get("content") or ""
             elif "content" in obj:            # llama.cpp /completion
@@ -446,6 +447,8 @@ def measure(url: str, prompt: str, max_tokens: int = 64,
             t_last = now
             tokens += 1
             parts.append(delta)
+        else:
+            raise EOFError("поток оборвался до [DONE]")
 
     t_end = time.perf_counter()
     if t_first is None:                       # сервер не отдал ни одного токена
@@ -535,7 +538,7 @@ def report(out, wall, price_per_hour):
           f"(при {price_per_hour:.2f} USD/час)")
     print(f"{'метрика':>8} {'p50':>9} {'p95':>9} {'max':>9}")
     for name, xs in (("ttft_ms", ttft), ("tpot_ms", tpot), ("e2e_ms", e2e)):
-        print(f"{name:>8} {pct(xs,50):>9.1f} {pct(xs,95):>9.1f} {max(xs):>9.1f}")
+        print(f"{name:>8} {pct(xs,50):>9.1f} {pct(xs,95):>9.1f} {max(xs, default=float('nan')):>9.1f}")
 
 
 def main():
@@ -569,16 +572,7 @@ MOCK_SLOTS=2 MOCK_TOK_S=40 python bench/mock_server.py
 python bench/sse_client.py --n 3 --max-tokens 64
 ```
 
-Ожидаемый вывод (числа зависят от машины, важны соотношения):
-
-```
-run  ttft_ms  tpot_ms  tokens   e2e_ms
-  1    210.4     25.1      64   1785.9
-  2    208.7     25.0      64   1783.2
-  3    211.9     25.2      64   1794.0
-```
-
-`tpot_ms ≈ 1000/40 = 25`, `ttft_ms ≈ 80 + len(prompt)/4/1200*1000`. Разброс между прогонами < 5%.
+Без очереди TTFT близок к `80 + (len(prompt) // 4) / 1200 * 1000` мс, TPOT около 25 мс. К первому токену добавляются 63 интервала, а не 64.
 
 **Нагрузочный тест, недогруз:**
 
@@ -586,7 +580,7 @@ run  ttft_ms  tpot_ms  tokens   e2e_ms
 python bench/load_test.py --n 20 --rate 1.0 --max-tokens 64 --price 0.50
 ```
 
-Ожидаемо: `ttft_ms p95` близок к одиночному TTFT (очередь не растёт, 1 rps < 2 слота × 40 tok/s), throughput ≈ `20 × 64 / wall`.
+Сравните TTFT p95 с одиночным запросом. Фактический throughput равен `20 × 64 / wall`.
 
 **Нагрузочный тест, перегруз:**
 
@@ -594,7 +588,7 @@ python bench/load_test.py --n 20 --rate 1.0 --max-tokens 64 --price 0.50
 python bench/load_test.py --n 20 --rate 8.0 --max-tokens 64 --price 0.50
 ```
 
-Ожидаемо: `ttft_ms p95` в 3–10 раз выше, `tpot_ms` практически не изменился, throughput упирается в `2 × 40 = 80 tok/s`. Это и есть подпись «очередь, а не деградация декодирования».
+Ожидаемо: `ttft_ms p95` обычно выше, `tpot_ms` практически не изменился, throughput упирается в предел около `2 × 64 / 1.665 ≈ 77 tok/s`. Это и есть подпись «очередь, а не деградация декодирования».
 
 **Повтор с 4 слотами:**
 
@@ -603,7 +597,7 @@ MOCK_SLOTS=4 python bench/mock_server.py     # перезапустить
 python bench/load_test.py --n 20 --rate 8.0 --max-tokens 64
 ```
 
-Ожидаемо: throughput ~160 tok/s, `ttft p95` примерно вдвое ниже.
+Ожидаемо: верхняя оценка throughput около 154 tok/s, `ttft p95` примерно вдвое ниже.
 
 **На настоящем llama.cpp:**
 
@@ -637,5 +631,4 @@ python bench/load_test.py --n 20 --rate 8.0 --max-tokens 128
 
 
 ---
-
 

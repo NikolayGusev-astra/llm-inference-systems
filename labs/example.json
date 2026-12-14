@@ -1,0 +1,55 @@
+{
+  "ids": [
+    "A",
+    "B",
+    "C",
+    "D"
+  ],
+  "limit_s": 20,
+  "rows": [
+    {
+      "id": "A",
+      "start": 0,
+      "first": 8,
+      "end": 18,
+      "prompt": 64000,
+      "cached": 0,
+      "output": 201,
+      "finish": "stop",
+      "passed": true
+    },
+    {
+      "id": "B",
+      "start": 0,
+      "first": 12,
+      "end": 24,
+      "prompt": 64000,
+      "cached": 0,
+      "output": 241,
+      "finish": "stop",
+      "passed": true
+    },
+    {
+      "id": "C",
+      "start": 6,
+      "first": 7,
+      "end": 12,
+      "prompt": 64000,
+      "cached": 63000,
+      "output": 101,
+      "finish": "length",
+      "passed": true
+    },
+    {
+      "id": "D",
+      "start": 12,
+      "first": null,
+      "end": 30,
+      "prompt": 64000,
+      "cached": 0,
+      "output": 0,
+      "finish": "timeout",
+      "passed": false
+    }
+  ]
+}

@@ -1,10 +1,10 @@
 # Интеграция курса LLM Inference Systems в hermes-site.
 # Пишет content/courses/llm-inference/*.md + _course.json, копирует иллюстрации.
 # Запуск ПОСЛЕ того, как модули сгенерированы и проверены.
+import argparse
 import os, re, shutil
 
-COURSE = r"C:/Work/Assist/llm-inference-course"
-SITE = r"C:/Work/Assist/hermes-site/site"
+COURSE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CID = "llm-inference"
 
 MODULES = [
@@ -62,16 +62,21 @@ MODULES = [
     ("17-unified-hybrid", "Unified memory и гибридные ноды: четвёртый путь инференса",
      "Аппаратная ось поверх MLX/CUDA/CPU: Apple M, AMD Strix Halo, NVIDIA DGX Spark, placement, MoE expert offload и гибридная нода с fast-head.",
      "Unified memory, горячие эксперты и KV-хэндофф между большой памятью и быстрой GPU"),
+    ("18-agent-capacity", "Сколько агентов выдержит сервер",
+     "От очереди до принятого ответа: нагрузка на длинном контексте, перенос KV-кэша, сроки и качество. Практикум на Python без GPU.",
+     "Четыре попытки за 30 секунд: только A завершена вовремя и правильно"),
 ]
-
-HUB_SUMMARY = ("Бесплатный практический курс LLM Inference Systems: тринадцать модулей от matmul до собственного "
-               "мини-движка инференса с paged KV-кэшем, continuous batching и W4-квантованием. Ядро tiny-llm, "
-               "расширение CUDA, llama.cpp и vLLM.")
 
 def fm_str(s):
     return '"' + s.replace('"', '\\"') + '"'
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--site', required=True, help='Local export directory')
+    SITE = os.path.abspath(parser.parse_args().site)
+    sources = sorted(f[:-3] for f in os.listdir(os.path.join(COURSE, 'modules')) if f.endswith('.md'))
+    if sources != [m[0] for m in MODULES]:
+        raise ValueError('modules and navigation disagree')
     # 1) курс-каталог сайта
     cdir = os.path.join(SITE, "content", "courses", CID)
     os.makedirs(cdir, exist_ok=True)
@@ -111,10 +116,8 @@ summary: {fm_str(summary)}
         open(os.path.join(cdir, slug + ".md"), "w", encoding="utf-8", newline="\n").write(fm + body + "\n")
         print("written", slug, len(body.split()), "слов")
     # _course.json
-    import json
-    json.dump({"version": "1.0.0", "repo": "https://github.com/skyzh/tiny-llm"},
-              open(os.path.join(cdir, "_course.json"), "w", encoding="utf-8"), indent=2)
-    print("done")
+    shutil.copyfile(os.path.join(COURSE, '_course.json'), os.path.join(cdir, '_course.json'))
+    print('done')
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

@@ -10,7 +10,7 @@ summary: "Собираем qwen-serve-lite: шедулер, paged KV, int4, сэ
 Двенадцать модулей курса дали отдельные кирпичи: fused-операторы, KV-кэш, int4-веса, сэмплер, шедулер, paged-аллокатор. Здесь мы складываем из них работающий сервер `qwen_serve` — мини-движок инференса Qwen3-0.6B на torch CPU (MLX-путь опционален и помечен отдельно). Движок принимает HTTP-запросы в формате OpenAI Chat Completions, стримит токены по SSE, ведёт continuous batching с чанкерной префиллой, хранит KV в страницах по 16 токенов с prefix caching и умеет работать с int4-весами.
 
 
-Цель не «написать ещё один inference-фреймворк», а собрать систему, которую можно измерить по шести внешним критериям приёмки: детерминизм при seed, совпадение greedy-вывода с `transformers`, ускорение ≥1.5× на 8 параллельных запросах, ускорение TTFT при попадании в prefix cache, отсутствие фрагментации paged-KV на смеси длин и деградация качества int4 не более 20% по top-5. Все числа в модуле считаются для Qwen3-0.6B: 28 слоёв, hidden 1024, 16 query-голов, 8 KV-голов (GQA 2:1), head_dim 128, intermediate 3072, словарь 151936.
+Цель не «написать ещё один inference-фреймворк», а собрать систему, которую можно измерить по шести внешним критериям приёмки: детерминизм при seed, совпадение greedy-вывода с `transformers`, ускорение ≥1.5× на 8 параллельных запросах, сокращение числа вычисленных токенов при попадании в prefix cache, отсутствие фрагментации paged-KV на смеси длин и деградация качества int4 не более 20% по top-5. Все числа в модуле считаются для Qwen3-0.6B: 28 слоёв, hidden 1024, 16 query-голов, 8 KV-голов (GQA 2:1), head_dim 128, intermediate 3072, словарь 151936.
 
 ## Архитектура движка
 
@@ -56,7 +56,7 @@ summary: "Собираем qwen-serve-lite: шедулер, paged KV, int4, сэ
 
 **Почему именно чанкерная префилла.** Без неё один промпт на 3000 токенов блокирует декод остальных на всё время префилла. При бюджете 2048 и чанке 512 длинный префилл разбивается на 6 шагов, между которыми декодирующиеся последовательности получают по токену. Это цена: TTFT длинного промпта растёт примерно на (число чанков − 1) × время decode-шага, зато p99 межтокенного интервала остаётся ровным.
 
-**Память.** KV на токен = 2 × 28 слоёв × 8 KV-голов × 128 × 2 байта = 114 688 Б = 112 КиБ. Блок из 16 токенов — 1.75 МиБ. Под 512 блоков (8 192 токена) уходит 896 МиБ; веса int4 с группой 64 — 0.6e9 × 0.5 Б + (0.6e9/64) × 2 Б ≈ 300 МБ + 18.7 МБ ≈ 319 МБ. Итого движок живёт в ~1.3 ГБ RSS на CPU, что позволяет держать на ноутбуке 8 параллельных сессий по 1k токенов контекста.
+**Память при fp16.** KV на токен = 2 × 28 слоёв × 8 KV-голов × 128 × 2 байта = 114 688 Б = 112 КиБ. Блок из 16 токенов — 1.75 МиБ. Под 512 блоков (8 192 токена) уходит 896 МиБ. В стандартном режиме float32 пул вдвое больше. Это размер данных KV, не RSS процесса.
 
 **Prefix caching.** Хэш блока считается от (хэш предыдущего блока, 16 token id) — цепочкой, как в vLLM. Совпадение хэшей даёт переиспользование страниц без копирования: refcount +1, запись запрещена до copy-on-write. Системный промпт курса (около 200 токенов = 13 блоков) при втором запросе экономит 13 префилл-шагов — это и есть проверяемый пункт приёмки №4.
 
@@ -68,7 +68,7 @@ summary: "Собираем qwen-serve-lite: шедулер, paged KV, int4, сэ
 | `ops.py` | RMSNorm, RoPE, SwiGLU, softmax — fused-версии на torch | 02, 07 | эталонные операторы и их численные допуски |
 | `attention.py` | GQA-attention с чтением из paged KV | 02, 09 | causal-маска, масштаб 1/√128 |
 | `kv_cache.py` | страничный аллокатор, refcount, LRU, CoW | 04, 09 | наивный KV → PagedAttention |
-| `quant_int4.py` | групповое int4-квантование весов, dequant на лету | 05 | group_size=64, zero-point |
+| `quant.py` | групповое int4-квантование весов, dequant на лету | 05 | group_size=64, zero-point |
 | `model.py` | 28 блоков Qwen3, загрузка safetensors, forward по батчу | 02, 07 | прямая реализация архитектуры |
 | `sampler.py` | greedy / temperature / top-k / top-p, seed | 03 | порядок фильтров и генератор |
 | `scheduler.py` | continuous batching, chunked prefill, бюджет шага | 08 | политика «кто следующий» |
@@ -268,13 +268,11 @@ class QuantLinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor: ...
 ```
 
-**Вход и выход.** `quantize_int4(torch.randn(2048, 1024), 64)` → `packed.shape == (2048, 512)`, `scale.shape == (2048, 16)`, `dequantize().shape == (2048, 1024)`. `relative_error` на нормальных весах — в пределах 0.08–0.10. `matmul_int4(x, qw)` при `x` формы `[B, 1024]` → `[B, 2048]`, относительное расхождение с `F.linear(x, w)` меньше 2% по норме Фробениуса на батче из 16 векторов.
+**Вход и выход.** `quantize_int4(torch.randn(2048, 1024), 64)` → `packed.shape == (2048, 512)`, `scale.shape == (2048, 16)`, `dequantize().shape == (2048, 1024)`. `relative_error` на нормальных весах — в пределах 0.08–0.10. `matmul_int4(x, qw)` при `x` формы `[B, 1024]` → `[B, 2048]`, относительное расхождение с `F.linear(x, w)` обычно около 9% по норме Фробениуса на батче из 16 векторов.
 
 **Арифметика.** Для группы из 64 отсчётов `N(0,1)` размах ≈ 4.8σ, шаг квантования `s = 4.8/15 ≈ 0.32`, СКО ошибки `s/√12 ≈ 0.092` — это 9.2% от σ веса. На скалярном произведении длины 1024 ошибки складываются некогерентно: `√1024 × 0.092 = 2.94` против сигнала `√1024 = 32`, то есть ≈9% относительной ошибки логита. Именно поэтому пункт приёмки №6 проверяет не точное совпадение, а долю общих токенов в top-5 (>80%).
 
-**Размер.** 596 млн параметров Qwen3-0.6B: веса в int4 — `596e6 / 2 = 298 МБ`; метаданные — `596e6 / 64 = 9.31e6` групп × `(2 Б scale + 2 Б zero) = 37.2 МБ`. Итого ≈335 МБ против 1192 МБ в fp16, сжатие 3.55×. В разделе «Архитектура» округление до 319 МБ предполагало однобайтовый zero-point; здесь он в fp16 ради скорости `dequantize`.
-
-`dequantize` вызывается на каждом forward, поэтому int4 на CPU проигрывает по скорости fp32-матмулу и выигрывает по памяти: 335 МБ читаются с RAM вместо 1.2 ГБ. Кэш материализованных весов (`materialize()`) — компромисс для замеров throughput.
+**Размер.** В int4 переводим только матрицы линейных слоёв. На группу из 64 весов приходится 32 байта и ещё 4 байта на масштаб и минимум группы. Эмбеддинги и нормы остаются в исходном формате. На каждом вызове `dequantize()` создаёт временную матрицу; сжатие весов само по себе не гарантирует ускорения.
 
 ## Задание 12.3: сэмплер с детерминизмом по seed
 
@@ -323,6 +321,7 @@ class BatchItem:
     is_prefill: bool
     chunk_index: int = 0
     n_chunks: int = 1
+    last_chunk: bool = True
 
 class Scheduler:
     def __init__(self, max_batch=8, chunk_size=512, step_budget=2048,
@@ -339,7 +338,7 @@ class Scheduler:
 
 `on_step_done({req_id: token_id})` дописывает токен, проверяет eos/`max_tokens`, освобождает `SequenceCache` завершённых и возвращает список закрытых `req_id`. Побочный эффект — счётчики `prefill_tokens_total`, `decode_tokens_total`, `queue_depth`.
 
-**Ожидание (пункт приёмки №3).** 8 запросов, промпт 64 токена, выход 64 токена, `max_batch=8`. Последовательный прогон — 8 × (64 префилла + 64 декода) шагов модели. Батчевый — 64 префилл-шага, слитых в 8 чанков, и 64 decode-шага, каждый на батче из 8. Ускорение берётся из того, что 335 МБ int4-весов читаются один раз на батч, а не восемь: ожидаемый выигрыш 2.5–4×, порог приёмки 1.5×.
+**Пункт приёмки №3.** Если 64 токена промпта помещаются в один чанк, для 64 токенов ответа достаточно одного префилла и 63 шагов декодирования. Для восьми запросов сравните время выполнения последовательно и в батче. На маленькой модели тест проверяет порог 1.1×, а 1.5× на реальных весах остаётся отдельной целью.
 
 ## Задание 12.5: движок, HTTP, SSE и метрики
 
@@ -415,7 +414,8 @@ class ModelConfig:
             self.hidden * self.q_dim + 2 * self.hidden * self.kv_dim
             + self.q_dim * self.hidden + 3 * self.hidden * self.intermediate
         )
-        return self.n_layers * per_layer + self.vocab * self.hidden
+        norms = self.n_layers * (2 * self.hidden + 2 * self.head_dim) + self.hidden
+        return self.n_layers * per_layer + self.vocab * self.hidden + norms
 
 
 @dataclass
@@ -461,8 +461,10 @@ class EngineConfig:
     def weights_bytes(self) -> int:
         n = self.model_cfg.n_params()
         if self.quant == "int4":
-            groups = n / self.group_size
-            return int(n * 0.5 + groups * 4)     # 4 Б на группу: scale + zero в fp16
+            mc = self.model_cfg
+            plain = mc.vocab * mc.hidden + mc.n_layers * (2 * mc.hidden + 2 * mc.head_dim) + mc.hidden
+            linear = n - plain
+            return plain * self.dtype_bytes + linear // 2 + linear // self.group_size * 4
         return n * self.dtype_bytes
 
     def validate(self) -> None:
@@ -470,6 +472,8 @@ class EngineConfig:
             raise ValueError("block_size должен быть степенью двойки")
         if self.kv_blocks < self.max_batch * 2:
             raise ValueError("kv_blocks < 2 * max_batch: батч не поместится в пул")
+        if min(self.max_batch, self.chunk_size, self.step_budget, self.group_size) <= 0:
+            raise ValueError("размеры должны быть положительными")
         if self.max_batch > self.step_budget:
             raise ValueError("max_batch > step_budget: декод не влезет в шаг")
         if self.chunk_size > self.step_budget:
@@ -560,6 +564,8 @@ class BlockAllocator:
         for _ in range(n):
             while not self._free:
                 if evict is None or not evict():
+                    for allocated in out:
+                        self.release(allocated)
                     raise OutOfBlocks(
                         f"нужно {n} блоков, свободно {len(self._free)}, "
                         f"всего {self.num_blocks}"
@@ -645,7 +651,7 @@ class PagedKVCache:
     def _ensure_rows(self, rows: int) -> None:
         if rows <= self.k.shape[1]:
             return
-        target = max(rows, self.k.shape[1] + self.slab)
+        target = min(self.num_blocks, max(rows, self.k.shape[1] + self.slab))
         k = torch.zeros(self.n_layers, target, self.block_size,
                         self.n_kv_heads, self.head_dim, dtype=self.dtype)
         v = torch.zeros_like(k)
@@ -657,7 +663,8 @@ class PagedKVCache:
 
     def _evict_one(self) -> bool:
         """Вытесняет один кэшируемый блок (refcount==1 и в prefix cache)."""
-        for h, b in reversed(self._lru):          # с холодного конца
+        for h in self._lru:  # сначала самый старый ключ
+            b = self._hash_to_block[h]
             if self._block_to_hash.get(b) == h and self.alloc.refcount[b] == 1:
                 self._drop_cached(h, b)
                 return True
@@ -667,9 +674,7 @@ class PagedKVCache:
         self._lru.pop(h, None)
         self._hash_to_block.pop(h, None)
         self._block_to_hash.pop(b, None)
-        self.alloc.refcount[b] -= 1               # ссылка prefix cache
-        if self.alloc.refcount[b] <= 0:
-            self.alloc.release(b)
+        self.alloc.release(b)
         self.alloc.n_evicted += 1
 
     def match_prefix(self, hashes: Sequence[int]) -> List[Tuple[int, int]]:
@@ -683,7 +688,8 @@ class PagedKVCache:
         if out:
             self.prefix_hits += 1
             self.prefix_tokens_saved += len(out) * self.block_size
-            for _, b in out:
+            for h, b in out:
+                self._lru.move_to_end(h)
                 self.alloc.retain(b)
         return out
 
@@ -692,7 +698,7 @@ class PagedKVCache:
     def write(self, layer: int, blocks: Sequence[int], slots: Sequence[int],
               k_new: torch.Tensor, v_new: torch.Tensor) -> None:
         """k_new/v_new: [T, n_kv_heads, head_dim] токенов шага; slots — их позиции."""
-        rows = max(slots) + 1 if slots else 0
+        rows = max(blocks, default=-1) + 1
         self._ensure_rows(rows)
         for j, s in enumerate(slots):
             bi, si = divmod(s, self.block_size)
@@ -757,6 +763,10 @@ class SequenceCache:
 
     def reserve(self, extra: int):
         """Аллокация блоков под extra строк. Возвращает (новые блоки, их слоты)."""
+        if extra and self._length % self.cache.block_size:
+            bi = self._length // self.cache.block_size
+            if self.cache.alloc.refcount[self.blocks[bi]] > 1:
+                self._cow_copy(bi)
         before = len(self.blocks)
         self._alloc_for(extra)
         fresh = self.blocks[before:]
@@ -772,32 +782,13 @@ class SequenceCache:
         self.cache.write(layer, self.blocks, slots, k_new, v_new)
 
     def fork_from(self, other: "SequenceCache") -> None:
-        """Копия чужой таблицы: разделяемые блоки по ссылке, последний — COW.
-
-        Последний блок копируется всегда: следующая запись форка пойдёт либо в
-        его хвост (если он неполный), либо сразу за ним — а расширение полного
-        блока невозможно, поэтому честная семантика это eager-копия хвоста.
-        """
-        self.blocks = []
-        for bi, b in enumerate(other.blocks):
-            is_last = bi == len(other.blocks) - 1
-            if is_last and other._length > 0:
-                self.blocks.append(b)          # пока ссылка, скопируем ниже
-            else:
-                self.cache.alloc.retain(b)
-                self.blocks.append(b)
-        self._length = other._length
-        self._shared_from = len(self.blocks)
-        if self.blocks and other._length > 0:
-            # последний блок не шарим: refcount не увеличиваем, вместо этого копия
-            src = self.blocks[-1]
-            (nb,) = self.cache.alloc.allocate(1, evict=self._try_evict)
-            self.cache._ensure_rows(max(src, nb) + 1)
-            self.cache.k[:, nb] = self.cache.k[:, src]
-            self.cache.v[:, nb] = self.cache.v[:, src]
-            self.cache.alloc.release(src)
-            self.blocks[-1] = nb
-            self.cache.alloc.n_cow += 1
+        """Делим полные блоки; неполный хвост копируем перед записью."""
+        if self.blocks or self.cache is not other.cache:
+            raise ValueError("нужна пустая таблица в том же пуле")
+        self.blocks = other.blocks.copy()
+        for b in self.blocks:
+            self.cache.alloc.retain(b)
+        self._length = other.length
 
     def _cow_copy(self, bi: int) -> None:
         (nb,) = self.cache.alloc.allocate(1, evict=self._try_evict)
@@ -814,7 +805,7 @@ class SequenceCache:
 
         COW здесь не нужен: adopt_prefix ставит length на границу полного блока,
         поэтому запись никогда не попадает в разделяемый блок; неполный хвостовой
-        блок копируется в fork_from.
+        блок копируется в reserve.
         """
         if extra < 0:
             raise ValueError("commit с отрицательным extra")
@@ -842,11 +833,63 @@ class SequenceCache:
             self.cache.alloc.retain(b)            # ссылка prefix cache
 
     def release(self) -> None:
-        for b in self.blocks[self._shared_from:]:
+        for b in self.blocks:
             self.cache.alloc.release(b)
-        # разделяемые блоки не отпускаем: refcount prefix cache держит их
+        # У кэша остаётся собственная ссылка.
         self.blocks = []
         self._length = 0
+```
+
+### `qwen_serve/quant.py`
+
+```python
+from __future__ import annotations
+from dataclasses import dataclass
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+@dataclass
+class QuantWeight:
+    packed: torch.Tensor
+    scale: torch.Tensor
+    zero: torch.Tensor  # минимум группы в единицах веса
+    shape: tuple[int, int]
+    group_size: int
+
+    def dequantize(self):
+        q = torch.stack((self.packed & 15, self.packed >> 4), -1)
+        q = q.reshape(*self.scale.shape, self.group_size).float()
+        return (q * self.scale[..., None] + self.zero[..., None]).reshape(self.shape)
+
+    def nbytes(self):
+        return sum(t.numel() * t.element_size() for t in (self.packed, self.scale, self.zero))
+
+@torch.no_grad()
+def quantize_int4(w, group_size=64):
+    if w.ndim != 2 or group_size <= 0 or group_size % 2 or w.shape[1] % group_size:
+        raise ValueError("нужна матрица с целым числом чётных групп в строке")
+    x = w.float().reshape(w.shape[0], -1, group_size)
+    lo = x.amin(-1)
+    scale = ((x.amax(-1) - lo) / 15).clamp_min(1e-7)
+    q = ((x - lo[..., None]) / scale[..., None]).round().clamp(0, 15).byte()
+    packed = (q[..., ::2] | (q[..., 1::2] << 4)).flatten(1)
+    return QuantWeight(packed, scale.half(), lo.half(), tuple(w.shape), group_size)
+
+def matmul_int4(x, qw, bias=None):
+    return F.linear(x, qw.dequantize().to(x.dtype), bias)
+
+def relative_error(w, qw):
+    return float((w - qw.dequantize()).norm() / w.norm().clamp_min(1e-12))
+
+class QuantLinear(nn.Module):
+    def __init__(self, weight, group_size=64, bias=None):
+        super().__init__()
+        self.qw = quantize_int4(weight, group_size)
+        self.bias = bias
+
+    def forward(self, x):
+        return matmul_int4(x, self.qw, self.bias)
 ```
 
 ### `qwen_serve/model.py`
@@ -881,7 +924,7 @@ from .paged import PagedKVCache, SequenceCache
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """x / sqrt(mean(x^2) + eps) * weight по последней оси, одной формулой.
 
-    Никаких промежуточных копий на весь тензор: mean и rsqrt считаются в fp32,
+    В eager-режиме pow создаёт промежуточный тензор. mean и rsqrt считаются в fp32,
     даже если x в bf16 — иначе на 28 слоях накапливается заметный сдвиг.
     """
     var = x.float().pow(2).mean(dim=-1, keepdim=True)
@@ -889,7 +932,7 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     return (x.float() * inv).to(x.dtype) * weight
 
 def silu_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    """SwiGLU: silu(gate) * up, ровно два чтения и одна запись."""
+    """SwiGLU: silu(gate) * up, в eager-режиме с промежуточным результатом."""
     return F.silu(gate) * up
 
 def _rope_tables(head_dim: int, max_seq: int, theta: float,
@@ -1292,6 +1335,7 @@ class BatchItem:
     is_prefill: bool
     chunk_index: int = 0
     n_chunks: int = 1
+    last_chunk: bool = True
 
 @dataclass
 class _State:
@@ -1354,38 +1398,19 @@ class Scheduler:
         if L + req.max_tokens > self.max_seq_len:
             self.n_rejected += 1
             return False
-        if L >= self.max_seq_len:
+        if req.max_tokens < 1 or L + req.max_tokens > self.kv_blocks * self.block_size:
             self.n_rejected += 1
             return False
 
-        # prefix cache: цепочка хэшей по полным блокам, кроме последнего —
-        # последний блок оставляем себе, иначе модель не увидит ни одного
-        # некэшированного токена и нечего будет сэмплировать.
-        prefix_len = 0
-        if self.prefix_cache and self.cache is not None:
-            n_full = L // self.block_size
-            limit = n_full - 1 if L % self.block_size == 0 else n_full
-            if limit > 0:
-                hashes = block_hashes(req.prompt_ids, self.block_size)
-                hits = self.cache.match_prefix(hashes[:limit])
-                if hits:
-                    seq.adopt_prefix(hits)
-                    prefix_len = len(hits) * self.block_size
-                    self.prefix_hits += 1
-
-        self.waiting.append((req, seq, prefix_len))
+        self.waiting.append((req, seq, 0))
         return True
 
-    # --- один шаг ---------------------------------------------------------
-
     def _can_admit(self, req: Request, seq: SequenceCache) -> bool:
-        """Хватит ли блоков под промпт + max_tokens (admission control)."""
-        if self.cache is None:
-            return True
-        need = math.ceil((len(req.prompt_ids) + req.max_tokens) / self.block_size)
-        have = len(seq.blocks)
-        free = self.cache.alloc.stats()["free"]
-        return (need - have) <= free
+        # Консервативный резерв без скидки за общие блоки. Блоки только
+        # в prefix cache можно вытеснить. Ожидающие запросы их не держат.
+        def need(r):
+            return math.ceil((len(r.prompt_ids) + r.max_tokens) / self.block_size)
+        return need(req) + sum(need(st.req) for st in self.active.values()) <= self.kv_blocks
 
     def step(self) -> List[BatchItem]:
         items: List[BatchItem] = []
@@ -1414,6 +1439,13 @@ class Scheduler:
             if not self._can_admit(req, seq):
                 break
             self.waiting.popleft()
+            if self.prefix_cache and self.cache is not None:
+                hashes = block_hashes(req.prompt_ids[:-1], self.block_size)
+                hits = self.cache.match_prefix(hashes)
+                if hits:
+                    seq.adopt_prefix(hits)
+                    prefix_len = seq.length
+                    self.prefix_hits += 1
             st = _State(req=req, seq=seq, prompt_len=len(req.prompt_ids),
                         prefix_len=prefix_len, fed=prefix_len)
             self.active[req.req_id] = st
@@ -1432,6 +1464,7 @@ class Scheduler:
                 input_ids=list(st.req.prompt_ids[start:start + n]),
                 positions=list(range(start, start + n)),
                 is_prefill=True,
+                last_chunk=n == remaining,
                 chunk_index=start // self.chunk_size,
                 n_chunks=max(1, math.ceil(remaining / self.chunk_size)),
             ))
@@ -1576,10 +1609,8 @@ class HFTokenizer:
 
 def load_tokenizer(model_path: Optional[str]):
     if model_path:
-        try:
+        if model_path != "none":
             return HFTokenizer(model_path)
-        except Exception:
-            pass
     return ByteTokenizer()
 
 def apply_chat_template(messages: Sequence[Dict[str, str]]) -> str:
@@ -1607,6 +1638,8 @@ class StreamDecoder:
         try:
             full = self.tok.decode(self.ids)
         except (UnicodeDecodeError, ValueError):
+            return ""
+        if full.endswith("\ufffd"):
             return ""
         if full.startswith(self.text):
             delta = full[len(self.text):]
@@ -1716,6 +1749,7 @@ class Engine:
         while True:
             piece = q.get()
             if piece is None:
+                self._queues.pop(req_id, None)
                 return
             yield piece
 
@@ -1739,11 +1773,15 @@ class Engine:
 
     def cancel(self, req_id: str) -> None:
         with self._lock:
-            if req_id in self.scheduler.active:
-                self.scheduler.finish(req_id)
+            self.scheduler.waiting = deque(item for item in self.scheduler.waiting if item[0].req_id != req_id)
+            self.scheduler.finish(req_id)
             self._close(req_id, "cancelled")
 
     def metrics(self) -> Dict[str, object]:
+        with self._lock:
+            return self._metrics_locked()
+
+    def _metrics_locked(self):
         now = time.perf_counter()
         while self._tok_window and now - self._tok_window[0][0] > 10.0:
             self._tok_window.popleft()
@@ -1760,7 +1798,7 @@ class Engine:
             "tokens_per_sec": round(tps, 1),
             "kv_blocks_total": self.cfg.kv_blocks,
             "kv_blocks_used": st.get("used", 0),
-            "kv_blocks_cached": st.get("cached", 0),
+            "kv_blocks_cached": st.get("cached_hashes", 0),
             "kv_blocks_free": st.get("free", 0),
             "prefix_cache_hits": st.get("prefix_cache_hits", 0),
             "prefix_tokens_saved": st.get("prefix_tokens_saved", 0),
@@ -1780,7 +1818,8 @@ class Engine:
                 time.sleep(0.0005)
                 continue
             try:
-                self._run_step(items)
+                with self._lock:
+                    self._run_step(items)
             except OutOfBlocks:
                 self._errors += 1
                 for it in items:
@@ -1795,6 +1834,9 @@ class Engine:
                     self._close(it.req_id, "error")
 
     def _run_step(self, items) -> None:
+        items = [it for it in items if it.req_id in self.scheduler.active]
+        if not items:
+            return
         seqs = [self.scheduler.seq_of(it.req_id) for it in items]
         input_ids = [it.input_ids for it in items]
         start_pos = [it.positions[0] for it in items]
@@ -1802,7 +1844,7 @@ class Engine:
 
         tokens: Dict[str, int] = {}
         for i, it in enumerate(items):
-            if it.is_prefill and it.chunk_index + 1 < it.n_chunks:
+            if it.is_prefill and not it.last_chunk:
                 continue                       # промежуточный чанк: логиты не нужны
             st = self.scheduler.state_of(it.req_id)
             sampler = self._samplers[it.req_id]
@@ -1811,7 +1853,7 @@ class Engine:
         self._emit(tokens)
         done = self.scheduler.on_step_done(tokens)
         for rid in done:
-            self._close(rid, "stop")
+            self._close(rid, "stop" if tokens[rid] == self.scheduler.eos_token_id else "length")
 
     # --- вывод ------------------------------------------------------------
 
@@ -1827,8 +1869,6 @@ class Engine:
                 if rid not in self._t_first:
                     self._t_first[rid] = now
                     self._ttft.append((now - self._arrival[rid]) * 1000.0)
-                else:
-                    self._tpot.append((now - self._t_last[rid]) * 1000.0)
                 self._t_last[rid] = now
                 self._tok_window.append((now, 1))
                 if piece:
@@ -1851,7 +1891,10 @@ class Engine:
 
     def _close(self, req_id: str, reason: str, flush_text: bool = True) -> None:
         with self._lock:
-            q = self._queues.pop(req_id, None)
+            q = self._queues.get(req_id)
+            count = self._completion.get(req_id, 0)
+            if count > 1 and reason in ("stop", "length"):
+                self._tpot.append((self._t_last[req_id] - self._t_first[req_id]) * 1000 / (count - 1))
             self._reasons[req_id] = reason
             self._decoders.pop(req_id, None)
             self._samplers.pop(req_id, None)
@@ -2001,7 +2044,7 @@ class Handler(BaseHTTPRequestHandler):
                 "completion_tokens": self.engine._completion.get(rid, 0),
             }
             usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
-            self.wfile.write(self._chunk(rid, {}, finish="stop", usage=usage))
+            self.wfile.write(self._chunk(rid, {}, finish=self.engine._reasons[rid], usage=usage))
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
@@ -2032,7 +2075,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def build_server(cfg: EngineConfig, engine: Optional[Engine] = None) -> ThreadingHTTPServer:
     eng = engine or Engine(cfg)
-    if engine is not None and not (eng._thread and eng._thread.is_alive()):
+    if not (eng._thread and eng._thread.is_alive()):
         eng.start()
     handler = type("BoundHandler", (Handler,), {
         "engine": eng,
@@ -2134,6 +2177,13 @@ def make_engine(**kw) -> Engine:
 
 # --- 1. детерминизм при seed ---------------------------------------------
 
+def last_logits(model, cfg, ids):
+    mc = cfg.model_cfg
+    cache = PagedKVCache(mc.n_layers, mc.n_kv_heads, mc.head_dim, cfg.kv_blocks,
+                         cfg.block_size, prefix_cache=False)
+    return model(cache, [SequenceCache(cache, "check")], [ids], [0])[0]
+
+
 def test_seed_determinism():
     logits = torch.randn(512, generator=torch.Generator().manual_seed(0))
     p = SamplingParams(temperature=0.8, top_k=40, seed=7)
@@ -2147,6 +2197,7 @@ def test_seed_determinism():
     assert tc != ta, "разные seed дали одинаковый текст"
 
     d = Sampler(p)
+    d.sample(logits)
     d.reset()
     td = [d.sample(logits) for _ in range(64)]
     assert td == ta, "reset() не вернул поток в начало"
@@ -2179,24 +2230,21 @@ def test_greedy_matches_transformers():
     from qwen_serve.model import build_model
     model = build_model(WEIGHTS, cfg.model_cfg, dtype=torch.float32,
                         max_seq_len=cfg.max_seq_len)
-    tok = ByteTokenizer.__new__(ByteTokenizer)     # не нужен: подаём id напрямую
-    eng = Engine(cfg, model=model, tokenizer=hf_tok)
-    eng.start()
-    try:
-        rid = eng.submit([{"role": "user", "content": prompt}],
-                         SamplingParams(temperature=0.0, max_tokens=16))
-        out = "".join(eng.stream(rid))
-    finally:
-        eng.stop()
-    # допускаем расхождение в 1 токен из 16: разные реализации softmax
-    ours = hf_tok(out, add_special_tokens=False).input_ids
+    ours = []
+    for _ in range(16):
+        token = int(last_logits(model, cfg, ids[0].tolist() + ours).argmax())
+        ours.append(token)
+        if token == cfg.model_cfg.eos_token_id:
+            break
+    assert len(ours) == len(ref_ids)
     same = sum(a == b for a, b in zip(ours, ref_ids))
     assert same >= len(ref_ids) - 1, f"greedy расходится: {ours} vs {ref_ids}"
 
 # --- 3. батчинг ускоряет суммарный throughput ----------------------------
 
 def _run_8(max_batch: int) -> float:
-    eng = make_engine(max_batch=max_batch)
+    torch.manual_seed(0)
+    eng = make_engine(max_batch=max_batch, prefix_cache=False)
     eng.start()
     try:
         t0 = time.perf_counter()
@@ -2205,13 +2253,17 @@ def _run_8(max_batch: int) -> float:
                 for _ in range(8)]
         for rid in rids:
             list(eng.stream(rid))
-        return time.perf_counter() - t0
+        elapsed = time.perf_counter() - t0
+        assert eng.metrics()["errors_total"] == 0
+        assert all(eng._completion[rid] == 8 for rid in rids)
+        return elapsed
     finally:
         eng.stop()
 
 def test_batching_throughput():
-    seq = _run_8(max_batch=1)
-    par = _run_8(max_batch=8)
+    from statistics import median
+    pairs = [(_run_8(1), _run_8(8)) for _ in range(3)]
+    seq, par = map(median, zip(*pairs))
     speedup = seq / par
     # На toy-модели (lookup-веса, 8 токенов) эффект ограничен overhead шедулера;
     # на настоящей memory-bound модели батч из 8 даёт до ~8x throughput (модуль 04).
@@ -2272,22 +2324,28 @@ def test_paged_no_fragmentation():
 def test_copy_on_write():
     cache = PagedKVCache(n_layers=1, n_kv_heads=1, head_dim=8,
                          num_blocks=8, block_size=4, prefix_cache=False)
-    k = torch.zeros(4, 1, 8)
+    k = torch.zeros(3, 1, 8)
     a = SequenceCache(cache, "a")
-    a.reserve(4)
+    a.reserve(3)
     a.write(0, k, k)
-    a.commit(4)
+    a.commit(3)
 
     b = SequenceCache(cache, "b")
     b.fork_from(a)
     assert b.length == a.length
 
     k2 = torch.ones(4, 1, 8)
+    assert a.blocks == b.blocks
     b.reserve(4)
     b.write(0, k2, k2)
     b.commit(4)
     assert cache.alloc.stats()["n_cow"] >= 1
-    assert b.blocks[-1] != a.blocks[-1], "запись прошла в общий блок"
+    assert b.blocks[0] != a.blocks[0]
+    assert cache.k[0, b.blocks[0], 3].eq(1).all()
+    assert cache.k[0, a.blocks[0], 3].eq(0).all()
+    a.release()
+    b.release()
+    assert cache.alloc.stats()["free"] == 8
 
 def test_block_hashes_chain():
     toks = list(range(48))
@@ -2311,14 +2369,13 @@ def test_int4_top5_agreement():
     q4 = build_model(WEIGHTS, cfg.model_cfg, dtype=torch.float32,
                      max_seq_len=cfg.max_seq_len, quant="int4", group_size=64)
 
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(WEIGHTS)
     hits = 0
     for p in prompts:
-        ids = torch.tensor([byte + 4 for byte in p.encode()], dtype=torch.long)[None, :]
-        with torch.no_grad():
-            a = fp(ids)
-            b = q4(ids)
-        top5_fp = set(torch.topk(a[0, -1], 5).indices.tolist())
-        top5_q4 = set(torch.topk(b[0, -1], 5).indices.tolist())
+        ids = tokenizer.encode(p, add_special_tokens=False)
+        top5_fp = set(last_logits(fp, cfg, ids).topk(5).indices.tolist())
+        top5_q4 = set(last_logits(q4, cfg, ids).topk(5).indices.tolist())
         hits += len(top5_fp & top5_q4)
     ratio = hits / (5 * len(prompts))
     assert ratio > 0.8, f"int4: совпадение top-5 {ratio:.2f} < 0.80"
@@ -2333,12 +2390,14 @@ pip install torch safetensors pytest
 python -m pytest -q tests/test_acceptance.py -k "not transformers and not int4"
 ```
 
-Ожидаемо: `5 passed, 2 skipped` за 20–60 с. Пропущены пункты, требующие весов.
+Ожидаемо: `7 passed, 2 deselected`. Фильтр исключает проверки с весами.
 
 **Полный прогон приёмки с реальной моделью:**
 
 ```bash
-huggingface-cli download Qwen/Qwen3-0.6B --local-dir ./Qwen3-0.6B
+pip install transformers tokenizers huggingface_hub
+hf download Qwen/Qwen3-0.6B --local-dir ./Qwen3-0.6B
+python -m pytest -q tests/test_acceptance.py
 python -m qwen_serve --model ./Qwen3-0.6B --quant none --port 8000
 ```
 
@@ -2346,13 +2405,13 @@ python -m qwen_serve --model ./Qwen3-0.6B --quant none --port 8000
 
 ```
 28 слоёв, hidden=1024, kv_heads=8
-KV на токен: 112 КиБ, на блок 16: 1.75 МиБ
-пул KV: 512 блоков = 896 МиБ
-веса (none): 2275 МиБ
+KV на токен: 224 КиБ, на блок 16: 3.50 МиБ
+пул KV: 512 блоков = 1792 МиБ
+веса (none): 2274 МиБ
 listening on http://127.0.0.1:8000
 ```
 
-С `--quant int4` последняя строка — `веса (int4): 320 МиБ`.
+С `--quant int4` последняя строка — `веса (int4): 830 МиБ`.
 
 **Проверка эндпоинтов:**
 
@@ -2365,18 +2424,18 @@ curl -sN localhost:8000/v1/chat/completions \
 curl -s localhost:8000/metrics | python -m json.tool
 ```
 
-Стрим обязан отдать `data: {"...","delta":{"role":"assistant"}...}` первым, затем по куску текста, затем `finish_reason":"stop"` с `usage` и `data: [DONE]`. Повторный запрос с тем же телом и `seed` даёт побайтово тот же текст.
+Стрим обязан отдать `data: {"...","delta":{"role":"assistant"}...}` первым, затем по куску текста, затем `finish_reason` (`stop` либо `length`) с `usage` и `data: [DONE]`. Повторный запрос с тем же телом и `seed` даёт побайтово тот же текст.
 
 **Чеклист приёмки** — шесть пунктов, каждый со своей командой и порогом:
 
 | № | Критерий | Команда | Порог |
 |---|---|---|---|
-| 1 | Детерминизм при seed | `pytest -q -k seed_determinism` | последовательности равны при одном seed, расходятся при разных |
-| 2 | Greedy = transformers | `pytest -q -k greedy_matches` | расхождение ≤1 токен из 16 |
-| 3 | Батчинг ускоряет | `pytest -q -k batching_throughput` | speedup > 1.5× на 8 запросах |
-| 4 | Prefix cache | `pytest -q -k prefix_cache` | prefill-токенов во втором запросе меньше, `prefix_tokens_saved ≥ 16` |
-| 5 | Нет фрагментации | `pytest -q -k paged or cow or hashes` | `used == Σ⌈len/16⌉`, после release `free == total` |
-| 6 | int4 не рушит качество | `pytest -q -k int4_top5` | совпадение top-5 > 80% на 5 промптах |
+| 1 | Детерминизм при seed | `python -m pytest -q -k seed_determinism` | последовательности равны при одном seed, расходятся при разных |
+| 2 | Greedy = transformers | `python -m pytest -q -k greedy_matches` | расхождение ≤1 токен из 16 |
+| 3 | Батчинг ускоряет | `python -m pytest -q -k batching_throughput` | speedup > 1.1× на учебной модели |
+| 4 | Prefix cache | `python -m pytest -q -k prefix_cache` | prefill-токенов во втором запросе меньше, `prefix_tokens_saved ≥ 16` |
+| 5 | Нет фрагментации | `python -m pytest -q -k "paged or copy_on_write or hashes"` | `used == Σ⌈len/16⌉`, после release `free == total` |
+| 6 | int4 не рушит качество | `python -m pytest -q -k int4_top5` | совпадение top-5 > 80% на 5 промптах |
 
 **Ручной замер пропускной способности** (то, что видит пользователь):
 
@@ -2408,7 +2467,7 @@ PY
 
 - **CUDA-кернелы.** Всё, что здесь сделано на torch, в продакшене — отдельные кернелы: fused RMSNorm+RoPE одним проходом, FlashAttention-2 с paged-таблицей блоков, int4-матмул через `mma.sync` с `group_size=64`. Ориентир по объёму — llm.c и FlashAttention-1/2; ориентир по интерфейсу — `paged_attention_v1/v2` из vLLM.
 - **MoE.** Qwen3-0.6B плотная; следующая ступень — Qwen3-30B-A3B с 128 экспертами и 8 активными. Меняется шедулер: батч надо собирать так, чтобы эксперты были горячими, а не по принципу «кто раньше пришёл». Это expert parallelism из «How to Scale Your Model», гл. 8–9.
-- **Многоузловой инференс.** Один узел упирается в память KV, а не в FLOPs: 112 КиБ на токен × 8192 токена × 8 сессий = 7 ГБ. Дальше — tensor parallel по слоям (all-reduce на каждом блоке), pipeline parallel по узлам (пузыри и micro-batching), disaggregated prefill/decode с передачей KV по RDMA.
+- **Многоузловой инференс.** Один узел упирается в память KV, а не в FLOPs: 112 КиБ на токен × 8192 токена × 8 сессий = 7 ГиБ. Дальше — tensor parallel внутри слоя (all-reduce на каждом блоке), pipeline parallel по узлам (пузыри и micro-batching), disaggregated prefill/decode с передачей KV по RDMA.
 - **MTP / спекулятивное декодирование.** Голова предсказывает 2–3 токена, верификация одним проходом большой модели. На CPU даёт 1.4–1.8× при аккуратном draft-модели; проверять надо на тех же шести пунктах, добавив седьмой: «распределение принятых токенов совпадает с обычным декодом».
 - **MLX-путь.** На Apple Silicon тот же движок переносится почти без изменений: `mx.array` вместо `torch.Tensor`, `mx.fast.rms_norm` и `mx.fast.rope` вместо ручных формул, unified memory снимает разделение на «веса в RAM / KV в RAM». Ориентир — tiny-llm, недели 3–5.
 - **Планировщик по SLA.** Сейчас политика FIFO; следующий шаг — приоритеты по TTFT/TPOT-бюджету и предсказание длины выхода (Orca-подобные эвристики), чтобы не тратить блоки на запросы, которые всё равно обрежутся по `max_tokens`.
@@ -2417,13 +2476,12 @@ PY
 
 - **Движок — это пять слоёв с узкими контрактами.** HTTP не знает про тензоры, шедулер не знает про HTTP, модель не знает про очереди. Каждый слой заменяется заглушкой, и именно это делает возможной внешнюю приёмку: `NaiveKVCache` подменяет `PagedKVCache` без правок в модели.
 - **Paged-KV убирает внешнюю фрагментацию по построению.** Блоки одного размера по 16 токенов, 1.75 МиБ на блок в fp16; смесь из 32 последовательностей длиной 1..512 занимает ровно `Σ⌈len_i/16⌉` блоков, внутренние потери — до 15 токенов на последовательность (0.84 МБ в среднем).
-- **Continuous batching с чанкерной префиллой — это бюджет, а не эвристика.** Бюджет 2048 слотов, декод первым, префилл чанками по 512, один слот в резерве при непустой очереди. Восемь запросов по 64 токена выхода дают 2.5–4× throughput на int4-весах, потому что 335 МБ весов читаются один раз на батч, а не восемь.
+- **Continuous batching с чанкерной префиллой — это бюджет, а не эвристика.** Бюджет 2048 слотов, декод первым, префилл чанками по 512, один слот в резерве при непустой очереди.
 - **Prefix caching — цепочка хэшей, а не хэш блока.** `h_i = H(h_{i-1} ‖ tokens)`; попадание в 13 блоков системного промпта экономит 208 префилл-токенов и снижает TTFT на десятки процентов при неизменном качестве ответа.
-- **int4 с группой 64 — это 335 МБ вместо 1192 МБ и ~9% ошибки логита.** Разброс группы `≈4.8σ`, шаг `0.32`, СКО `0.092`; на скалярном произведении длины 1024 ошибки складываются в 2.9 против сигнала 32. Отсюда критерий приёмки не «равно», а «top-5 совпадает больше чем в 80%».
+- **Для int4 с группой 64 оценим ошибку скалярного произведения.** Разброс группы `≈4.8σ`, шаг `0.32`, СКО `0.092`; на скалярном произведении длины 1024 ошибки складываются в 2.9 против сигнала 32. Отсюда критерий приёмки не «равно», а «top-5 совпадает больше чем в 80%».
 - **Детерминизм — свойство конструкции, а не везения.** `torch.Generator` создаётся один раз на запрос с `manual_seed(seed)`, порядок фильтров фиксирован (`/T → top-k → softmax → top-p → multinomial`), `reset()` возвращает поток в начало. Без этого пункты 1 и 4 не воспроизводятся.
 - **Курс закрыт: от одного attention-блока до сервиса, который можно измерить.** Дальше — CUDA-кернелы, MoE, tensor/pipeline parallel и disaggregated prefill/decode; но методика та же: сформулировать инвариант, посчитать его в байтах и токенах, написать тест, который падает при нарушении.
 
 
 ---
-
 

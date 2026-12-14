@@ -501,7 +501,7 @@ tokens=... reserved_blocks=8192 paged_blocks=... ratio≈0.5
 waste_ratio=<0.04
 
 == 09.2 paged attention vs contiguous ==
-L=40 max|diff|=~1e-7
+L=40 max|diff| < 1e-5
 
 == 09.3 prefix sharing + copy-on-write ==
 system prompt: 500 tokens -> 32 blocks
@@ -523,7 +523,7 @@ after base.free(): pool.used=41
 - Резервирование KV-кэша под `max_seq_len` оставляет 60–80% памяти пустыми; PagedAttention снижает потери до <4% (SOSP'23).
 - KV-кэш = виртуальная память: логические блоки по 16 токенов, физические — из общего пула, маппинг в block table (int32, 8 КиБ на 32k контекста).
 - Рост последовательности — append без realloc; непрерывность физической памяти не нужна, внутренние потери ≤ 1 блок (2 МиБ) на последовательность.
-- Prefix sharing: форк копирует block table и инкрементирует refcount; запись в общий блок — через copy-on-write. 10 запросов с общим системным промптом 512 токенов экономят 556 МиБ.
+- Prefix sharing: форк копирует block table и инкрементирует refcount; запись в общий блок — через copy-on-write. 10 запросов с общим системным промптом 500 токенов и тремя новыми токенами каждый экономят 556 МиБ, пока базовый запрос жив, и 558 МиБ после его освобождения.
 - Декод-внимание по страницам — цикл по block table с online-softmax: та же схема, что в paged-attention ядре vLLM и FlashAttention.
 - RadixAttention (SGLang, RadixArk) идёт дальше PagedAttention: radix-дерево + LRU удерживают общие префиксы между запросами; цена — память (vLLM ~70 ГБ против ~56 ГБ у SGLang из-за преаллокации KV).
 - Attention backend'ы vLLM — FLASH_ATTN (дефолт) и FLASHINFER; для MLA-моделей дефолтные paged-кернелы заменяются ThunderMLA/FlexDecoding.
@@ -532,5 +532,4 @@ after base.free(): pool.used=41
 
 
 ---
-
 

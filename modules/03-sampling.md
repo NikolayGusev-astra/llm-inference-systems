@@ -7,7 +7,7 @@ summary: "От логитов к токену: temperature, top-k, top-p. Пол
 
 # LLM Inference Systems. Модуль 03: Автогрессивный цикл и сэмплирование
 
-Языковая модель — это функция `logits = f(tokens)`. Всё остальное (диалог, код, JSON) — надстройка над циклом: получить логиты, превратить их в распределение, выбрать токен, дописать его к входу, повторить. В этом модуле мы разберём каждое звено этого цикла с числами и соберём рабочий генератор Qwen3-0.6B на чистом torch, который на CPU выдаёт те же токены, что и `transformers.generate`. По дороге станет видно, почему наивный цикл стоит O(n²) и почему в модуле 04 появляется KV-кэш.
+Языковая модель — это функция `logits = f(tokens)`. Всё остальное (диалог, код, JSON) — надстройка над циклом: получить логиты, превратить их в распределение, выбрать токен, дописать его к входу, повторить. В этом модуле мы разберём каждое звено этого цикла с числами и соберём рабочий генератор Qwen3-0.6B на чистом torch, который на CPU выдаёт те же токены, что и greedy-цикл на `transformers`. По дороге станет видно, почему наивный цикл стоит O(n²) и почему в модуле 04 появляется KV-кэш.
 
 
 Никакого MLX и CUDA: всё, что ниже, запускается на ноутбуке под Windows/Linux/macOS на CPU. Модель 0.6B в fp32 занимает 2.4 ГБ RAM — влезает куда угодно.
@@ -38,7 +38,7 @@ p_i = exp(z_i / T) / Σ_j exp(z_j / T)
 
 **T = 0.5.** `z/T = [4, 2, 1, 0, -2]`, `exp = [54.598, 7.389, 2.718, 1.000, 0.135]`, сумма `65.840`, `p = [0.829, 0.112, 0.041, 0.015, 0.002]`. Токен A вырос с 56% до 83%.
 
-**T = 2.0.** `z/T = [1, 0.5, 0.25, 0, -0.5]`, `exp = [2.719, 1.649, 1.284, 1.000, 0.607]`, сумма `7.257`, `p = [0.375, 0.227, 0.177, 0.138, 0.084]`. Хвост поднялся с 2.8% до 8.4%.
+**T = 2.0.** `z/T = [1, 0.5, 0.25, 0, -0.5]`, `exp = [2.718, 1.649, 1.284, 1.000, 0.607]`, сумма `7.257`, `p = [0.375, 0.227, 0.177, 0.138, 0.084]`. Хвост поднялся с 2.8% до 8.4%.
 
 Практическая деталь: softmax считают со сдвигом на максимум (`exp(z - max(z))`), иначе при логитах порядка 100 `exp` уходит в inf, а при разностях порядка -100 — в 0. Сдвиг не меняет результат математически, но спасает от NaN.
 
@@ -188,15 +188,15 @@ Pre-norm, residual в fp32, никаких bias ни в одном линейн�
 
 ## 3.6 Почему без кэша всё плохо: O(n²)
 
-Наивный цикл пересчитывает весь префикс на каждом шаге. Стоимость генерации `n` токенов:
+Наивный цикл пересчитывает весь префикс на каждом шаге. Для промпта длины `P` число обработанных позиций равно `nP + n(n−1)/2`, с кэшем `P+n−1`. Это оценка работы проекций. Для плотного внимания при фиксированном P суммарная стоимость без кэша O(n³), с кэшем O(n²). Пример при `P=1`:
 
 ```
 Σ_{i=1..n} i = n(n+1)/2  ≈ n²/2  шагов-эквивалентов
 ```
 
-Для `n = 1024`: `524 800` против `1024` при кэше — **в 512 раз** больше работы. В абсолютных числах: `524 800 × 1.19 Гфлоп ≈ 625 Тфлоп` вместо `1.2 Тфлоп`. На CPU это разница между минутами и часами.
+Для `n = 1024`: `524 800` против `1024` при кэше — **в 512.5 раза** больше работы. В абсолютных числах: `524 800 × 1.19 Гфлоп ≈ 625 Тфлоп` вместо `1.2 Тфлоп`. На CPU это разница между минутами и часами.
 
-Для нашего упражнения (`n = 20`) переплата всего `210/20 = 10.5×` — терпимо, поэтому в этом модуле мы кэш не делаем и честно меряем наивный вариант. Но уже сейчас видно, куда смотреть: при decode нужны только K и V прошлых позиций, а они не меняются. Хранить их — это `2 × 28 слоёв × 8 голов × 128 × 2 байта = 112 КиБ на токен` в fp16. На 4096 токенов — **448 МиБ**, на максимальные 40960 — **4.5 ГиБ**, больше самих весов. Отсюда растёт вся индустрия управления KV-кэшем: PagedAttention, GQA, квантование кэша. Модуль 04.
+При `P = 1`, `n = 20` переплата всего `210/20 = 10.5×` — терпимо, поэтому в этом модуле мы кэш не делаем и честно меряем наивный вариант. Но уже сейчас видно, куда смотреть: при decode нужны только K и V прошлых позиций, а они не меняются. Хранить их — это `2 × 28 слоёв × 8 голов × 128 × 2 байта = 112 КиБ на токен` в fp16. На 4096 токенов — **448 МиБ**, на максимальные 40960 — **4.375 ГиБ**, больше самих весов. Отсюда растёт вся индустрия управления KV-кэшем: PagedAttention, GQA, квантование кэша. Модуль 04.
 
 ## Задание 03.1: сэмплер top-k/top-p
 
@@ -233,7 +233,7 @@ def sample_from_logits(logits, temperature=1.0, top_k=0, top_p=1.0, rng=None) ->
 - [ ] Порядок операций именно температура → top-k → softmax → top-p → перенормировка → выбор (проверяется тем, что при `top_k=1` результат не зависит от `top_p`).
 - [ ] При фиксированном `rng = np.random.default_rng(seed)` последовательность вызовов воспроизводима.
 - [ ] Возвращаемое значение — питоновский `int`, а не `np.int64`.
-- [ ] Время на 10 000 вызовов при `V = 151936` — не больше пары секунд (нет `O(V log V)` сортировки там, где хватает `np.partition`).
+- [ ] Замерьте отдельно top-k без полной сортировки и top-p с сортировкой. Укажите размер словаря и число вызовов.
 
 ## Задание 03.2: forward Qwen3-0.6B на torch CPU
 
@@ -255,8 +255,7 @@ def sample_from_logits(logits, temperature=1.0, top_k=0, top_p=1.0, rng=None) ->
 **Критерии приёмки:**
 
 - 20 greedy-токенов совпадают с `transformers` **по id**, один в один.
-- `max |logits_ref.float() - logits_ours| < 0.5` на последней позиции при эталоне в `bf16` (и `< 0.05`, если эталон тоже загружен в `float32`). Допуск `0.5` — это как раз масштаб шага `bf16`: у чисел порядка 10–20 мантисса bf16 грубее 0.1.
-- Сверять надо `logits` последней позиции после прогрева, а не первый токен: на первом шаге расхождение максимально.
+- На последней позиции одного и того же промпта сравните логиты в fp32: `max |logits_ref - logits_ours| < 0.05`. При близких максимумах даже малые отклонения могут менять greedy-id.
 - Никакого `past_key_values`: каждый шаг пересчитывает весь префикс — это и есть та самая переплата `n(n+1)/2`, которую уберёт модуль 04.
 
 ## Код
@@ -281,16 +280,24 @@ def sample_from_logits(logits, temperature: float = 1.0, top_k: int = 0,
         raise ValueError("empty logits")
 
     # 1) greedy
-    if temperature <= 0.0:
+    if not np.isfinite(z).all() or not np.isfinite(temperature) or temperature < 0:
+        raise ValueError("нужны конечные логиты и неотрицательная конечная температура")
+    if not 0 < top_p <= 1 or not isinstance(top_k, (int, np.integer)) or top_k < 0:
+        raise ValueError("проверьте top_p и top_k")
+    if temperature == 0.0:
         return int(np.argmax(z))
 
     # 2) температура
-    z = z / float(temperature)
+    with np.errstate(over="ignore"):
+        z = (z - z.max()) / float(temperature)
 
     # 3) top-k (через partition, без полной сортировки)
     if 0 < top_k < V:
         kth = np.partition(z, V - top_k)[V - top_k]     # k-й по величине
-        z = np.where(z >= kth, z, -np.inf)
+        keep = z > kth
+        ties = np.flatnonzero(z == kth)
+        keep[ties[:top_k - int(keep.sum())]] = True  # при равенстве берём меньшие id
+        z = np.where(keep, z, -np.inf)
 
     # 4) softmax со сдвигом на максимум
     m = np.max(z)
@@ -440,7 +447,7 @@ def forward(w, cfg, input_ids: torch.Tensor) -> torch.Tensor:
     if cfg["tie"]:
         lm = w["model.embed_tokens.weight"]
     else:
-        lm = w.get("lm_head.weight", w["model.embed_tokens.weight"])
+        lm = w["lm_head.weight"]
     return h @ lm.T
 
 
@@ -462,6 +469,9 @@ def main():
     args = ap.parse_args()
 
     torch.set_num_threads(os.cpu_count() or 1)
+    if not os.path.isdir(args.model):
+        from huggingface_hub import snapshot_download
+        args.model = snapshot_download(args.model, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.jinja"])
     cfg = read_cfg(args.model)
     w = load_weights(args.model)
     print(f"loaded {len(w)} tensors, cfg={cfg}")
@@ -477,26 +487,29 @@ def main():
     print(f"ours  ({dt:.1f}s): {tok.decode(mine)}")
 
     ref = AutoModelForCausalLM.from_pretrained(
-        args.model, torch_dtype=torch.bfloat16).eval()
+        args.model, torch_dtype=torch.float32).eval()
     with torch.no_grad():
-        gen = ref.generate(torch.tensor([ids]), max_new_tokens=args.n,
-                           do_sample=False, temperature=None, top_p=None,
-                           top_k=None, pad_token_id=tok.eos_token_id)
-    ref_ids = gen[0, len(ids):].tolist()
+        ref_ids = []
+        for _ in range(args.n):  # как и у нас, без остановки на EOS
+            last = ref(torch.tensor([ids + ref_ids]), use_cache=False).logits[0, -1]
+            ref_ids.append(int(last.argmax()))
     print(f"ref         : {tok.decode(ref_ids)}")
     print(f"ids match   : {mine == ref_ids}")
 
     with torch.no_grad():
         ours_last = forward(w, cfg, torch.tensor(ids, dtype=torch.long))[-1]
-        ref_last = ref(torch.tensor([ids])).logits[0, -1].float()
+        ref_last = ref(torch.tensor([ids]), use_cache=False).logits[0, -1].float()
     dmax = (ours_last - ref_last).abs().max().item()
-    print(f"max|dlogit| : {dmax:.4f}  (tolerance 0.5 for bf16 ref)")
+    print(f"max|dlogit| : {dmax:.4f}  (tolerance 0.05 for fp32 ref)")
+    if mine != ref_ids or not dmax < 0.05:
+        raise SystemExit("Сверка не пройдена")
 
     # бонус: тот же forward, но через сэмплер
-    rng = torch.Generator().manual_seed(args.seed)
+    import numpy as np
+    rng = np.random.default_rng(args.seed)
     p = torch.softmax(ours_last, dim=-1)
-    nxt = sample_from_logits(ours_last.numpy(), temperature=0.8, top_k=50, top_p=0.95)
-    print(f"sample(t=0.8,k=50,p=0.95) -> {tok.decode([nxt])} (p={p[nxt].item():.4f})")
+    nxt = sample_from_logits(ours_last.numpy(), temperature=0.8, top_k=50, top_p=0.95, rng=rng)
+    print(f"sample(t=0.8,k=50,p=0.95) -> {tok.decode([nxt])} (p_base={p[nxt].item():.4f})")
 
 
 if __name__ == "__main__":
@@ -525,7 +538,7 @@ PY
 # 2. forward + сверка
 python qwen3_cpu.py --model Qwen/Qwen3-0.6B --prompt "Столица Франции —" --n 20
 # ожидаем: ids match   : True
-#          max|dlogit| : ~0.05-0.30  (< 0.5)
+#          max|dlogit| : < 0.05 (fp32)
 ```
 
 Быстрые диагностики, если `ids match: False`:
@@ -535,7 +548,7 @@ python qwen3_cpu.py --model Qwen/Qwen3-0.6B --prompt "Столица Франц�
 | Первый же токен другой, `max|Δ| > 5` | забыт QK-norm (`q_norm`/`k_norm`) — самая частая ошибка в Qwen3 |
 | Текст связный, но «съезжает» на 5–8 токене | RoPE: перепутаны `rotate_half` и «соседние пары», или `theta` вместо `1e6` стоит `1e4` |
 | `Δ` растёт с длиной промпта | нет causal-маски либо маска наложена не на те оси |
-| `Δ ~ 1e-3`, ids совпадают | всё верно, это bf16-эталон |
+| `Δ ~ 1e-3`, ids совпадают | в пределах допуска fp32 |
 | `KeyError: lm_head.weight` | `tie_word_embeddings=true`, надо брать `embed_tokens` |
 | `Δ` огромный только на длинных промптах | забыт `1/sqrt(head_dim)` (у Qwen3 делитель по `head_dim=128`, не по `hidden/heads`) |
 
@@ -546,10 +559,9 @@ python qwen3_cpu.py --model Qwen/Qwen3-0.6B --prompt "Столица Франц�
 - KV-кэш для Qwen3-0.6B — `112 КиБ/токен` в fp16; 4096 токенов = 448 МиБ, 40960 = 4.5 ГиБ, то есть **больше самих весов**. Дальше — PagedAttention/GQA/квантование кэша (модуль 04).
 - Архитектура Qwen3 в 6 примитивов: RMSNorm → GQA-внимание с **QK-norm** → RoPE (`theta=1e6`, `rotate_half`) → residual → RMSNorm → SwiGLU → residual; ×28, затем final norm и tied `lm_head`.
 - Три места, где легко ошибиться: QK-norm (нет в Llama/Qwen2), `head_dim=128 ≠ hidden/heads=64`, и масштаб `1/sqrt(128)`.
-- Сверка с `transformers` — единственный надёжный тест: `bf16`-эталон даёт `max|Δlogit| ≲ 0.5` при точном совпадении greedy-id; в `float32` допуск падает до `0.05`.
+- Сравнивайте логиты на одинаковом префиксе и id на фиксированном числе шагов в одной точности.
 - Сэмплер держим на numpy и вне модели: `top-k` через `partition`, `top-p` через CDF-префикс, температура строго первой — так его можно тестировать на 10 000 прогонов без загрузки весов.
 
 
 ---
-
 

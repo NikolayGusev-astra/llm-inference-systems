@@ -65,7 +65,7 @@ Roofline-модель отвечает на вопрос «во что я упр
 
 Decode с batch=1 имеет `I = 1` — в 68 раз ниже перелома на M2 Pro и в 295 раз на H100. То есть на H100 decode утилизирует **0.34 %** пиковых флопсов. Это не баг реализации, это геометрия задачи.
 
-Prefill с `T = 1024` имеет `I ≈ 1024` — в 15 раз выше перелома, чисто compute-bound. Отсюда вывод, который стоит держать в голове: **оптимизировать decode SIMD-инструкциями бессмысленно, он ждёт память; оптимизировать prefill — осмысленно, он ждёт ALU**.
+Для prefill при `T = 1024` оценка по весам даёт `I ≈ 1024`. В decode SIMD тоже полезен, пока скалярный цикл не насыщает доступную полосу памяти.
 
 ## 6.4 Что делает BLAS быстрым
 
@@ -73,7 +73,7 @@ Prefill с `T = 1024` имеет `I ≈ 1024` — в 15 раз выше пере
 
 **1. Векторизация.** Компилятор или ручной intrinsic заменяет 8 скалярных FMA одной инструкцией `vfmadd231ps` над регистром YMM. Теоретический выигрыш ×8 (для AVX2, float32).
 
-**2. Блочность под кэш.** Наивный `ijk`-цикл на матрице `n × n` при `n = 4096` (64 МБ) читает B-матрицу `n` раз, итого `n³·4 = 275 ГБ` трафика при `n³·2 = 137 Гфлоп` работы — интенсивность 0.5 флоп/байт, то есть в 130 раз хуже перелома. Блокировка `64 × 64` снижает трафик до `2·n³/64` байт и поднимает интенсивность до 32 флоп/байт — почти до перелома.
+**2. Блочность под кэш.** Если при `ijk` матрицу B в fp32 приходится читать n раз, трафик только для неё составит `4n³` байт. При блокировке `64 × 64` и накоплении выходного блока в кэше чтение двух входных блоков на каждое блочное произведение даёт `2·4·n³/64` байт. Без учёта записи результата получаем `2n³ / (8n³/64) = 16` флоп/байт.
 
 **3. Упаковка (packing).** BLAS копирует тайлы в непрерывный буфер с нужным порядком — чтобы внутри микроядра обращения шли строго последовательно и без TLB-промахов.
 
@@ -226,7 +226,7 @@ Prefill обрабатывает `T` токенов сразу: `Y = X @ W`, `X`
 
 ## Задание 06.1 (обязательное, C): AVX2 matvec против наивного
 
-Собери `matvec_avx2.c` из раздела «Код» и измерь четыре комбинации: наивный и AVX2-кернел, каждый в сборке `-O0` и `-O3 -mavx2 -mfma`.
+Собери `matvec_avx2.c` из раздела «Код» и измерь четыре комбинации: наивный и AVX2-кернел, каждый в сборке `-O0` и `-O3`, обе с `-mavx2 -mfma`.
 
 Интерфейс:
 
@@ -240,37 +240,27 @@ void matvec_avx2 (const float *W, const float *x, float *y, int rows, int cols);
 Сборка:
 
 ```bash
-# Linux / macOS (Intel или Apple Silicon под Rosetta — AVX2 там нет, см. примечание)
-gcc -O0 -o mv_O0 matvec_avx2.c -lm
+# x86-64 с поддержкой AVX2 и FMA
+gcc -O0 -mavx2 -mfma -o mv_O0 matvec_avx2.c -lm
 gcc -O3 -mavx2 -mfma -o mv_O3 matvec_avx2.c -lm
 ./mv_O0 && ./mv_O3
 
-# macOS на Apple Silicon: AVX2 отсутствует, используйте NEON-ветку или запускайте в Docker x86_64
+# На ARM доступен только скалярный путь: cc -O3 matvec_avx2.c -lm -o mv_scalar
 # Windows, MSVC (x64 Native Tools Command Prompt):
 cl /O2 /arch:AVX2 matvec_avx2.c
 # Windows, mingw-w64:
 gcc -O3 -mavx2 -mfma -o mv_O3.exe matvec_avx2.c
 ```
 
-Что ожидать (порядок величин на DDR5, одно ядро):
-
-| Сборка / кернел | `rows=512` (8 МБ, в L3) | `rows=4096` (64 МБ, DRAM) |
-|---|---|---|
-| `-O0` naive | 0.9–1.5 мс | 6–9 мс |
-| `-O3` naive | 0.15–0.25 мс | 3.0–4.0 мс |
-| `-O3` AVX2 | 0.08–0.12 мс | 2.0–2.8 мс |
-
-Ускорение `AVX2 -O3` против `naive -O0` на маленькой матрице — **6–15×**, на большой — **2.5–3.5×**. Разница принципиальна: на 8 МБ данные живут в L3, и узкое место — ALU, векторизация даёт полный эффект. На 64 МБ упор в DRAM (64 МБ / 3 мс ≈ 21 ГБ/с), и никакая векторизация не поможет. Это ровно та roofline-модель из 6.3, только измеренная руками.
-
-Дополнительно объясните в комментарии к отчёту: почему `-O3` naive почти догнал AVX2? (GCC с `-O3 -mavx2` сам авто-векторизует внутренний цикл и делает ту же развёртку на 4 аккумулятора; наш ручной кернел даёт выигрыш только за счёт явного контроля над хвостом и отсутствия проверок границ.)
+Повторите сборки при `rows=512` и `rows=4096` (измените константу в `main`). Матрицы занимают 8 и 64 МиБ. Сопоставьте времена с размером кэша. Автовекторизацию проверяйте по отчёту компилятора, а не по времени. Строка `fallback` означает повтор скалярного пути, не замер AVX2.
 
 ## Задание 06.2: tiled prefill на numpy
 
 Запусти `prefill_tiled.py` из раздела «Код». Скрипт делает три вещи:
 
-1. Меряет пропускную способность DRAM на matvec `2048 × 2048` fp32 (это потолок decode).
+1. Меряет эффективную полосу matvec `2048 × 2048` fp32. Матрица может помещаться в кэш.
 2. Считает `Y = X @ W` при `T = 4096`, `d = 1536` с чанками `128, 256, 512, 1024, 4096` и печатает время, ГФЛОПС и объём перечитанных весов.
-3. Симулирует префилл 2-слойного блока (QKV + attention + MLP) при `T = 1024`, `d = 1024` с чанками `128` и `1024`.
+3. Оценивает суммарный объём чтения четырёх матриц по числу вызовов, без моделирования аппаратных кэшей.
 
 Интерфейс:
 
@@ -285,7 +275,7 @@ def matmul_chunked(X: np.ndarray, W: np.ndarray, chunk: int) -> np.ndarray:
 - Проверьте корректность: `np.allclose(matmul_chunked(X, W, 128), X @ W, atol=1e-4)`.
 - Ответьте числом: во сколько раз вырастает трафик весов при `chunk = 128` против `chunk = 4096` для слоя из 4 матриц `1536 × 1536` fp32?
 
-Ожидаемый результат: разница между чанками в пределах ±15 %, и скорее всего **полный прогон без нарезки окажется не хуже**. Это правильный ответ, а не провал задания: `np.dot` внутри уже блокирует (OpenBLAS: тайл 128, микроядро 8×6, упаковка), а наша нарезка только добавляет накладные расходы и перечитывание весов. Ускорение появится, если раскошелиться на матрицу, где активации заведомо больше L3, — попробуйте `T = 16384`, `d = 2048` (активации 134 МБ) и чанк 256.
+Полный прогон может оказаться быстрее: BLAS уже делит матрицы на блоки. Зафиксируйте вариант BLAS и число потоков.
 
 ## Код
 
@@ -295,7 +285,7 @@ def matmul_chunked(X: np.ndarray, W: np.ndarray, chunk: int) -> np.ndarray:
 /* matvec_avx2.c — наивный и AVX2-кернел matvec, замер в мс и ГБ/с.
  *
  * Сборка:
- *   gcc -O0 -o mv_O0 matvec_avx2.c -lm
+ *   gcc -O0 -mavx2 -mfma -o mv_O0 matvec_avx2.c -lm
  *   gcc -O3 -mavx2 -mfma -o mv_O3 matvec_avx2.c -lm
  *   cl  /O2 /arch:AVX2 matvec_avx2.c        (MSVC, x64)
  *   gcc -O3 -mavx2 -mfma -o mv_O3.exe matvec_avx2.c   (mingw-w64)
@@ -324,7 +314,7 @@ def matmul_chunked(X: np.ndarray, W: np.ndarray, chunk: int) -> np.ndarray:
   }
 #endif
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
   #include <immintrin.h>
 #endif
 
@@ -349,7 +339,7 @@ void matvec_naive(const float *W, const float *x, float *y, int rows, int cols) 
 
 /* ---------- AVX2: 4 независимых аккумулятора, 32 float за итерацию ---------- */
 void matvec_avx2(const float *W, const float *x, float *y, int rows, int cols) {
-#if defined(__AVX2__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     for (int i = 0; i < rows; i++) {
         const float *row = W + (size_t)i * (size_t)cols;
         __m256 a0 = _mm256_setzero_ps();
@@ -390,12 +380,13 @@ static double bench(matvec_fn fn, const float *W, const float *x, float *y,
                     int rows, int cols, int iters) {
     fn(W, x, y, rows, cols);                        /* прогрев */
     double t0 = now_ms();
-    for (int it = 0; it < iters; it++) fn(W, x, y, rows, cols);
+    matvec_fn volatile call = fn;
+    for (int it = 0; it < iters; it++) call(W, x, y, rows, cols);
     return (now_ms() - t0) / iters;
 }
 
 int main(void) {
-    /* rows=4096, cols=4096: 64 МБ — гарантированно из DRAM, не из L3 */
+    /* rows=4096, cols=4096: 64 МиБ, сравните с размером последнего уровня кэша */
     const int rows = 4096, cols = 4096, iters = 20;
     const size_t nW = (size_t)rows * cols;
     float *W = malloc(nW * sizeof(float));
@@ -421,7 +412,11 @@ int main(void) {
     double bytes = (double)nW * 4 + cols * 4;   /* W + x, y пренебрежимо */
     struct { const char *name; matvec_fn fn; } ks[] = {
         {"naive", matvec_naive},
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
         {"avx2 ", matvec_avx2 },
+#else
+        {"fallback", matvec_avx2 },
+#endif
     };
     printf("%-8s %10s %10s\n", "kernel", "ms", "GB/s");
     for (int k = 0; k < 2; k++) {
@@ -445,6 +440,8 @@ import numpy as np
 
 def matmul_chunked(X: np.ndarray, W: np.ndarray, chunk: int) -> np.ndarray:
     """X: (T, d), W: (d, d). Возвращает (T, d), считая блоками по chunk строк."""
+    if chunk <= 0:
+        raise ValueError("chunk должен быть положительным")
     T = X.shape[0]
     out = np.empty((T, W.shape[1]), dtype=X.dtype)
     for i in range(0, T, chunk):
@@ -462,12 +459,12 @@ def bench_ms(fn, n=3):
 
 rng = np.random.default_rng(0)
 
-# --- 1. потолок decode: matvec, упор в DRAM ---
+# --- 1. Эффективная полоса matvec ---
 Xv = rng.standard_normal((2048, 2048), dtype=np.float32)
 x = Xv[0]
 ms = bench_ms(lambda: Xv @ x, n=5)
 bytes_ = Xv.nbytes + x.nbytes
-print(f"matvec 2048x2048: {ms:.3f} мс, {bytes_/ms/1e6:.1f} ГБ/с  <- полоса DRAM (потолок decode)")
+print(f"matvec 2048x2048: {ms:.3f} мс, {bytes_/ms/1e6:.1f} ГБ/с  <- эффективная полоса matvec")
 
 # --- 2. tiled prefill: T=4096, d=1536 ---
 T, d = 4096, 1536
@@ -475,17 +472,17 @@ X = rng.standard_normal((T, d), dtype=np.float32)
 W = rng.standard_normal((d, d), dtype=np.float32)
 flops = 2.0 * T * d * d
 print(f"\nprefill T={T}, d={d}: активации {X.nbytes/1e6:.0f} МБ, веса {W.nbytes/1e6:.1f} МБ")
-print(f"{'chunk':>6} {'ms':>9} {'GFLOPS':>8} {'перечитано весов':>18}")
+print(f"{'chunk':>6} {'ms':>9} {'GFLOPS':>8} {'чтение весов':>18}")
 for chunk in (128, 256, 512, 1024, 4096):
     ms = bench_ms(lambda c=chunk: matmul_chunked(X, W, c))
-    reread = (T / chunk - 1) * W.nbytes / 1e6
+    reread = ((T + chunk - 1) // chunk) * W.nbytes / 1e6
     print(f"{chunk:>6} {ms:>9.1f} {flops/ms/1e6:>8.1f} {reread:>15.0f} МБ")
 
 assert np.allclose(matmul_chunked(X, W, 128), X @ W, atol=1e-4)
 
 # --- 3. трафик весов на слое из 4 матриц d x d ---
 for chunk in (128, 4096):
-    rereads = T / chunk
+    rereads = (T + chunk - 1) // chunk
     print(f"\nслой 4 матриц {d}x{d} fp32, chunk={chunk}: "
           f"{rereads:.1f}x чтение весов = {4 * rereads * W.nbytes / 1e6:.0f} МБ на слой")
 ```
@@ -494,7 +491,7 @@ for chunk in (128, 4096):
 
 ```bash
 # 1. AVX2-кернел (Windows mingw-w64):
-gcc -O0 -o mv_O0 matvec_avx2.c -lm
+gcc -O0 -mavx2 -mfma -o mv_O0 matvec_avx2.c -lm
 gcc -O3 -mavx2 -mfma -o mv_O3 matvec_avx2.c -lm
 ./mv_O0 && ./mv_O3
 # Windows MSVC (x64 Native Tools Command Prompt):
@@ -507,10 +504,10 @@ python prefill_tiled.py
 Чеклист:
 
 - [ ] `max|y1-y2| < 1e-3` — AVX2-кернел совпадает с наивным.
-- [ ] `mv_O3` быстрее `mv_O0` минимум в 3 раза (границы 2.5–15×, см. 06.1).
-- [ ] В таблице prefill разница между чанками ≤ ±15 %; `chunk=4096` не хуже — и вы можете объяснить почему (OpenBLAS блокирует сам).
+- [ ] Сравните времена двух сборок при одинаковых флагах SIMD.
+- [ ] Укажите лучший размер блока и разброс времени.
 - [ ] `np.allclose` на chunk=128 проходит.
-- [ ] Число перечитанных весов при chunk=128 ровно в 32 раза больше, чем при chunk=4096 (T/chunk = 4096/128).
+- [ ] Расчётное число чтений весов с учётом первого при chunk=128 ровно в 32 раза больше, чем при chunk=4096 (T/chunk = 4096/128).
 
 ## Сводка
 
@@ -525,5 +522,4 @@ python prefill_tiled.py
 
 
 ---
-
 

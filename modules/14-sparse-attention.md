@@ -98,9 +98,9 @@ Self-speculative декодинг с разреженным вниманием (
 
 Ещё одна ось, о которой легко забыть: **совместимость с ядром внимания**. Эвикшн-методы, ранжирующие по attention-весам (H2O), требуют, чтобы веса вообще существовали в рантайме — а optimized ядра вроде FlashAttention их не материализуют, экономя ровно на этом. KeyDiff сознательно построен так, чтобы обходить ограничение: оценка по ключам не требует прогонять QK^T и softmax, значит работает поверх любого ядра. При внедрении в существующий стек это часто решающий фактор — не «насколько умная эвристика», а «сколько инфраструктуры придётся вскрыть, чтобы её применить». Третья ось — интерактивность: эвикшн и block-gating решаются на лету и адаптируются к каждому запросу, статические паттерны фиксированы до деплоя; если распределение запросов неоднородно (часть запросов — RAG по документам, часть — чат), статический паттерн обязан обслуживать худший случай.
 
-## Задание 14.1. Block-sparse маска и замер FLOPs
+## Задание 14.1. Блочная маска и оценка FLOP
 
-Реализуем block-sparse attention: история нарезается на блоки размера `B`, запрос-токен attends на selected блоки. Считаем FLOPs против full attention на длинах 1k–32k.
+Каждый запрос видит выбранные блоки ключей и свой блок, но только до текущей позиции включительно. Сравним число разрешённых пар с полным причинным вниманием. NumPy выполняет плотные умножения: эта оценка не измеряет ускорение.
 
 ```python
 """Block-sparse attention: FLOPs comparison against full attention (CPU, numpy)."""
@@ -112,13 +112,13 @@ def block_sparse_mask(n_ctx: int, block: int, selected: np.ndarray) -> np.ndarra
 
     selected: boolean array [n_blocks], True = block participates.
     Token in position i attends to positions j where:
-      j is in a selected block, and j <= i (causality).
+      j is in a selected block or the query block (both subject to causality), and j <= i (causality).
     Returns mask [n_ctx, n_ctx]: 0 = attend, -inf = blocked.
     """
     n_blocks = n_ctx // block
-    assert len(selected) == n_blocks
+    assert n_ctx % block == 0 and len(selected) == n_blocks
     tok_block = np.arange(n_ctx) // block            # block index of each token
-    allowed_block = selected[tok_block[:, None]] & selected[tok_block[None, :]]
+    allowed_block = selected[tok_block[None, :]]
     causal = np.tril(np.ones((n_ctx, n_ctx), dtype=bool))
     # Self-block is always allowed (causal diagonal must survive, otherwise a
     # token in an unselected block has an all -inf row -> softmax NaN).
@@ -138,18 +138,20 @@ def sparse_attention(q, k, v, mask):
 
 
 def flops_full(n: int, d: int) -> int:
-    """QK^T + softmax-weighted V: 2 * n^2 * d each."""
-    return 4 * n * n * d
+    return 4 * d * (n * (n + 1) // 2)
 
 
 def flops_sparse(n: int, d: int, block: int, topk: int) -> int:
-    """Same op restricted to topk blocks per query block."""
-    n_blocks = n // block
-    active = n_blocks * topk * block * block  # allowed (q_block, k_block) pairs * block^2
-    return 4 * active * d
+    nb = n // block
+    assert n % block == 0 and 1 <= topk <= nb
+    selected = [0] + list(range(nb - topk + 1, nb))
+    diagonal = nb * block * (block + 1) // 2
+    earlier = sum(nb - 1 - j for j in selected) * block**2
+    return 4 * d * (diagonal + earlier)
 
 
 if __name__ == "__main__":
+    np.random.seed(0)
     n, d, block, topk = 4096, 128, 128, 4
     q = np.random.randn(n, d).astype(np.float32)
     k = np.random.randn(n, d).astype(np.float32)
@@ -157,30 +159,33 @@ if __name__ == "__main__":
     n_blocks = n // block
     selected = np.zeros(n_blocks, dtype=bool)
     selected[0] = True                                # sink / first block always
-    selected[-topk + 1:] = True                       # recent blocks
+    selected[n_blocks - topk + 1:] = True                       # recent blocks
     mask = block_sparse_mask(n, block, selected)
     out_sparse = sparse_attention(q, k, v, mask)
 
-    # verify causality: no future leakage
+    assert np.isneginf(mask[np.triu_indices(n, 1)]).all()
+    assert np.isfinite(mask.diagonal()).all()
+    assert np.isfinite(mask[block, 0])
+    assert np.isfinite(mask).sum() * 4 * d == flops_sparse(n, d, block, topk)
     strict_mask = np.where(np.tril(np.ones((n, n), dtype=bool)), 0.0, -np.inf)
     out_full_ref = sparse_attention(q, k, v, strict_mask)
     denom = np.linalg.norm(out_full_ref) + 1e-9
     rel_err = np.linalg.norm(out_sparse - out_full_ref) / denom
-    print(f"relative L2 error sparse vs full (same allowed set is larger -> expect diff): {rel_err:.3f}")
+    print(f"relative L2 error sparse vs full (different allowed sets): {rel_err:.3f}")
 
     # FLOPs table
-    print(f"{'n_ctx':>6} {'full GFLOP':>12} {'sparse GFLOP (topk=4/128)':>28} {'ratio':>8}")
+    print(f"{'n_ctx':>6} {'full GFLOP':>12} {'sparse GFLOP (k=4, B=128)':>28} {'ratio':>8}")
     for n_ctx in [1024, 4096, 16384, 32768]:
         f_full = flops_full(n_ctx, d) / 1e9
         f_sparse = flops_sparse(n_ctx, d, block, topk) / 1e9
         print(f"{n_ctx:>6} {f_full:>12.2f} {f_sparse:>28.2f} {f_sparse / f_full:>8.3f}")
 ```
 
-Ожидаемый вывод: sparse FLOPs — примерно `4/32 = 0.125` от full при top-`k{=}4` блоках из 32 (блок 128, контекст 4096). Отношение линейно по top-`k` и не зависит от `n` при фиксированном блоке — именно за это block-схемы и любят: предсказуемая стоимость при любом контексте.
+При фиксированном числе выбранных блоков доля работы зависит от длины контекста и расположения блоков. Ранний блок видят многие запросы, последний видят только запросы внутри него. Диагональные блоки считаем один раз.
 
-## Задание 14.2. KeyDiff-эвикшн: сколько кеша можно выкинуть до потери needle
+## Задание 14.2. Когда вытеснение удаляет полезный ключ
 
-Соберём игрушечный retrieval-тест: 1024 токена шума, needle в случайной позиции, вопрос в конце. Эвиктируем кэш по KeyDiff-критерию (отличие ключа от среднего удерживаемого набора) и ищем порог бюджета, при котором needle ещё восстанавливается.
+Заменим один из 1024 ключей на позиции 512 явным выбросом. Удаляем ближайший к среднему ключ, защищая первые четыре позиции. Это учебная эвристика по мотивам KeyDiff. Наличие ключа и вес внимания не доказывают правильность ответа модели.
 
 ```python
 """KeyDiff eviction on a toy needle-retrieval task (CPU, numpy)."""
@@ -238,10 +243,8 @@ full_out, full_w = full_attention_output(keys, values, q)
 needle_mass_full = full_w[needle_pos]
 print(f"needle attention mass (full cache): {needle_mass_full:.4f}")
 
-# Sink mass distributed over many near-identical noise keys: needle is not
-# privileged. To make eviction visibly fail, queries match noise clusters.
 print(f"{'budget':>7} {'needle kept':>12} {'attn mass':>10} {'max noise mass':>15}")
-for budget in [1024, 768, 512, 384, 256, 128, 64, 32, 16]:
+for budget in [1024, 768, 512, 384, 256, 128, 64, 32, 16, 5, 4]:
     k2, v2, idx = keydiff_evict(keys, values, budget)
     ok = needle_recovered(idx, needle_pos)
     _, w2 = full_attention_output(k2, v2, q)          # attention over evicted cache
@@ -254,13 +257,13 @@ k2, v2, idx = keydiff_evict(keys, values, 256, keep_first=0)
 print("without sink guard (budget=256), first tokens evicted:", 0 not in idx)
 ```
 
-Ожидаемая картина: при бюджете до сотен токенов needle держится — он геометрически выбивается из шумового облака, KeyDiff его не трогает. При бюджете порядка десятков кэш вырождается и масса внимания на needle падает. Это и есть практический смысл задания: **порог эвикшна корпус- и задача-специфичен**, универсальной цифры нет; на реальной модели порог ищется прогоном на своём representative-корпусе.
+Пока ключ остаётся, его вес при неизменном запросе не убывает: из знаменателя softmax удаляются положительные слагаемые. При бюджете четыре остаются только защищённые позиции, поэтому вес искомого ключа становится нулевым.
 
 ## Как проверить
 
 1. Сохраните оба блока кода в `.py`-файлы, запустите `python <файл>` — код не требует GPU и работает на numpy.
-2. Задание 14.1: проверьте, что отношение sparse/full FLOPs ≈ `topk * block / n_ctx` (для 4096, topk=4, block=128 — около 0.125); проверьте, что маска не пропускает будущие позиции (в коде есть causal-проверка через сравнение с полным causal-маском).
-3. Задание 14.2: убедитесь, что `needle attention mass (full cache)` > 0 (needle «виден» до эвикшна); наблюдайте порог бюджета, ниже которого needle выпадает. Попробуйте сдвинуть `needle_pos` и посчитать порог заново — цифра будет другой, это и есть тезис «bench-числа не переносятся».
+2. Сверьте число конечных элементов маски с расчётом. Отдельно проверьте запрет будущих позиций.
+3. При бюджете четыре проверьте удаление ключа. Перенесите его на позицию 2 и повторите: теперь он защищён.
 4. Сверьте арифметику кеша с модулем 04: 144 КиБ/токен для Qwen3-8B, 4.5 ГиБ на 32k — числа должны сходиться с таблицей из §2.2.
 
 ## Сводка
@@ -276,5 +279,4 @@ print("without sink guard (budget=256), first tokens evicted:", 0 not in idx)
 
 
 ---
-
 
