@@ -26,6 +26,7 @@ with tempfile.TemporaryDirectory() as dest:
         for j in [i-1, i+1]:
             if 0 <= j < len(slugs):
                 assert f'/{cid}/{slugs[j]}/' in nav, slug
+        assert not re.search(r'\]\(\d\d-[\w-]+\.md\)', page), slug
         for link in re.findall(r'\]\(/courses/llm-inference/([^)/]+)/\)', page):
             assert link in slugs, (slug, link)
         asset = f'{cid}/images/m{slug}.svg'

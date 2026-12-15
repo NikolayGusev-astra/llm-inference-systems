@@ -93,6 +93,9 @@ def main():
         # Источники модулей могут содержать собственный frontmatter. Он не должен
         # попадать в тело: интегратор формирует единственный frontmatter ниже.
         body = re.sub(r"\A---\s*\n.*?\n---\s*\n*", "", body, count=1, flags=re.S).strip()
+        # Относительные ссылки GitHub на сайте ведут на страницы, а не на Markdown.
+        for target in sources:
+            body = body.replace(f']({target}.md)', f'](/courses/{CID}/{target}/)')
         img = f"![{alt}](/courses/{CID}/images/m{slug}.svg)"
         paras = body.split("\n\n")
         if len(paras) > 2:
