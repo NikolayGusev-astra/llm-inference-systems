@@ -46,4 +46,4 @@
 - Apple M-серия: apple.com (архитектура unified memory)
 - KTransformers: github.com/kvcache-ai/ktransformers (CPU-GPU heterogeneous, MoE offload, KT-FT preprint)
 - SGLang/vLLM официальные docs для рецептов
-- замеры: наш internal план фермы (workplan-llm-farm-gateway.md) — как «наш замер»
+Сопоставить затраты на передачу и повторное вычисление на учебных данных.
