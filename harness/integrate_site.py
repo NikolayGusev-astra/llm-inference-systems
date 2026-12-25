@@ -12,6 +12,8 @@ from pathlib import Path
 
 CHAPTERS = json.loads((Path(COURSE) / 'specs/chapters.json').read_text(encoding='utf-8'))
 ALT = {
+    "26-session-cost": "Стоимость продолжения, сжатия и передачи при разном числе ходов",
+    "27-inference-clinic": "Поздний старт и пауза при одном времени завершения",
     "00-intro": "Три пути инференса: веса модели расходятся в MLX, CUDA и CPU-GGUF стеки",
     "01-tensors": "Токен проходит через все веса модели к логитам и следующему токену",
     "02-attention": "Q ищет по ключам, GQA режет KV-кэш в четыре раза",
